@@ -1,20 +1,32 @@
 // import piece from here
+use Piece``
 
 struct GameBoard{
-    pub state: [[u8; 10]; 20], 
+    pub game_matrix: [[u8; 10]; 20], 
     pub current_piece: Piece,
     pub is_over: bool
 }
 
+// Each grid in our game board can have three states (empty (0), locked block (1), or free block (2))
+
 impl GameBoard {
 
     pub fn new(){
-        GameBoard{}
+        GameBoard{
+            game_matrix: [[0; 10]; 20],
+            current_piece: Piece::new(),
+            is_over: false,
+        }
     }
     
     /// Returns true if a row is filled
     pub fn is_filled(&self, row_idx: u8) -> bool {
-        todo!();
+        for(int i = 0; i < 10; i++){
+            if(game_matrix[row_idx][i] != 1){ // All tiles in the row must be lcoked
+                    false
+                }
+        }
+        true
     }
     
     /// Adds newpiece as current falling piece
