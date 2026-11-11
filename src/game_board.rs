@@ -1,8 +1,10 @@
 // import piece from here
+use crate::parser::{Parser};
+use crate::piece::{Piece, Point};
 
-struct GameBoard{
-    pub state: [[u8; 10]; 20], 
-    pub current_piece: Piece,
+pub struct GameBoard{
+    pub state: Vec<Vec<u8>>, 
+    pub current_piece: Shape,
     pub is_over: bool
 }
 
@@ -24,7 +26,7 @@ impl GameBoard {
     }
     
     // Returns true if a piece struct can be placed into a board, as it currently is
-    pub fn is_valid_move(&self, piece : Piece) -> bool { 
+    pub fn is_valid_move(&self, piece : Piece) -> bool {  // THis should be put in game_engine
         todo!();
     }
     

@@ -1,6 +1,7 @@
+use crate::parser::{Kicks, TetrominoData};
 
 // (x, y) coordinates
-struct Point(u8, u8); 
+pub struct Point(u8, u8); 
 
 // (x, y) offsets
 struct Offset(u8, u8);
@@ -11,21 +12,14 @@ struct Rotation(Offset, Offset, Offset, Offset);
 // Clockwise, Counterclockwise
 enum RotationCmd{C, W};
 
-#[derive(Serialize, Deserialize)]
-enum WallKick{
-    Normal, 
-    I, 
-    O
-}
-
 // @Kaleb in parser please use serde::json parse this, might have to edit format though
 #[derive(Serialize, Deserialize)]
-struct PieceDesc{
-    rotations: [Rotation; 4], // rotations[0] -> 0, rotations[1] -> R, rotations[2] -> 2, rotations[3] -> L 
-    wall_kick: WallKick
+pub struct PieceDesc{
+    pub rotations: TetrominoData, 
+    pub wall_kick: Kicks
 }
 
-enum Shape {
+pub enum Shape {
     O(PieceDesc),
     I(PieceDesc),
     S(PieceDesc),
@@ -35,7 +29,7 @@ enum Shape {
     T(PieceDesc)
 }
 
-struct Piece {
+pub struct Piece {
     shape: Shape,
     current_rotation: u8,
     origin: Point
@@ -44,8 +38,8 @@ struct Piece {
 impl Piece {
     pub fn new(piece_type: Shape, origin: Point) -> Self{
         Piece{
-            piece_type : piece_type, 
-            current_rotation = 0, 
+            shape : piece_type, 
+            current_rotation: 0, 
             origin: origin
         }
     }
@@ -53,12 +47,12 @@ impl Piece {
     pub fn rotate(&mut self, rotation: RotationCmd){
         match rotation{
             RotationCmd::C => self.current_rotation = (self.current_rotation + 1) % 4,
-            Rotation::W => self.current_rotation = (self.current_rotation - 1) % 4
+            RotationCmd::W => self.current_rotation = (self.current_rotation - 1) % 4
         }
     }
 
-    pub fn apply_gravity(&mut self, amount: u8){
-        self.origin += amount;
+    pub fn apply_gravity(&mut self, amount: u8){ // Also dont we want to just subtract by one
+        self.origin.1 += amount; // Assuming .1 is the y coordinate
     }
 
     fn kick(&mut self, test_number: u8){
@@ -68,7 +62,7 @@ impl Piece {
     // Apply kick, return copy of self. Copy lets board test if the kick resulted in valid, and replace 
     // current piece if and only if the kicked position works with the board. Otherwise it can discard it. 
     pub fn apply_kick(&mut self, rotation: RotationCmd, test_number: u8) -> Self{
-        let copy = self.clone(); 
+        let copy = self.clone();  // we cannot just do this if we do not implement clone/copy
 
         copy.rotate(rotation);
         copy.kick()
