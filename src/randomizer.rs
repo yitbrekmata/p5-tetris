@@ -1,9 +1,13 @@
+use rand::seq::SliceRandom;      // gives Vec the .shuffle() method
+use rand::SeedableRng;           // gives from_seed() and the Seed type
+use rand_xoshiro::Xoshiro128PlusPlus;
+
 type RngAlgorithm = Xoshiro128PlusPlus; // Add a dependency for this
 
 pub struct BagRandomizer<T> {
-    bag: Vec<T>,
-    idx: usize,
-    rng: RngAlgorithm,
+    pub bag: Vec<T>,
+    pub idx: usize,
+    pub rng: RngAlgorithm,
 }
 
 impl<T> BagRandomizer<T> {
