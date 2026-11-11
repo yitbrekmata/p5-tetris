@@ -1,7 +1,7 @@
 // import piece from here
-use Piece``
+use crate::piece::Piece;
 
-struct GameBoard{
+pub struct GameBoard{
     pub game_matrix: [[u8; 10]; 20], 
     pub current_piece: Piece,
     pub is_over: bool
@@ -11,19 +11,19 @@ struct GameBoard{
 
 impl GameBoard {
 
-    pub fn new(){
-        GameBoard{
-            game_matrix: [[0; 10]; 20],
-            current_piece: Piece::new(),
+    pub fn new(first_piece: Piece) -> Self {
+        GameBoard {
+            game_matrix: [[0; 10]; 24],
+            current_piece: first_piece,
             is_over: false,
         }
     }
     
     /// Returns true if a row is filled
-    pub fn is_filled(&self, row_idx: u8) -> bool {
-        for(int i = 0; i < 10; i++){
-            if(game_matrix[row_idx][i] != 1){ // All tiles in the row must be lcoked
-                    false
+    pub fn is_filled(&self, row_idx: usize) -> bool {
+        for i in 0..10 {
+            if self.game_matrix[row_idx][i] != 1{ // All tiles in the row must be lcoked
+                    return false;
                 }
         }
         true
@@ -32,22 +32,69 @@ impl GameBoard {
     /// Adds newpiece as current falling piece
     /// and automatically replaces w/ new falling piece
     pub fn lock_piece(&mut self, next_piece: Piece){
-        todo!();
+        let cells = self.current_piece.cells();
+        // We need to mark the cells of current piece as locked, check if a line has been filled, and go to next piece
+
+        for i in 0..4 { // Mark the cells of current piece as locked
+            let col = cells[i].0 as usize;
+            let row = cells[i].1 as usize;
+            self.game_matrix[row][col] = 1; // 1 signifies a locked piece
+        }
+
+
+        // I think spec said before you clear the lines, double check to make sure the next piece won't be going over all ready
+        for i in 0..4 {
+            if cells[i].1 >= 20 {
+                self.is_over = true;
+                return;
+            }
+        }
+        // TODO : Put into a helper?
+        let mut new_game_matrix = [[0u8; 10]; 24];
+        let mut new_row_idx = 0;
+        for row in 0..24 {
+            if !self.is_filled(row) {
+                new_game_matrix[new_row_idx] = self.game_matrix[row];
+                new_row_idx += 1;
+            }
+        }
+        self.game_matrix = new_game_matrix;
+        self.current_piece = next_piece;
+
     }
     
     // Returns true if a piece struct can be placed into a board, as it currently is
-    pub fn is_valid_move(&self, piece : Piece) -> bool { 
-        todo!();
+    pub fn is_valid_move(&self, piece : &Piece) -> bool { 
+        let cells = piece.cells();
+
+        for i in 0..4 {
+            let col = cells[i].0; // current column of cur block
+            let row = cells[i].1; // current row of cur block
+            if col < 0 || col >= 10 || row < 0 || row >= 24 as i32 { // I put row >= 24, which is the actuall number of cells, beyond the 20 
+                return false; // not on the board
+            }
+            if self.game_matrix[row as usize][col as usize] == 1 {
+                return false; // in contact with a tetrionmino that is already locked, invalid
+            }
+        }
+        true // valid placement
     }
     
     /// Checks if the game is over <- A piece is locked on the 20th row
-    pub fn is_terminated() -> bool{
-        todo!()
+    pub fn is_terminated(&self) -> bool{
+        return self.is_over();
     }
 
-    // 
-    pub fn move_down(&mut self){
-        self.current_piece.origin.0 += 1; 
+    // returns true if moved down, false if it was unable to and reverts the move
+    pub fn move_down(&mut self) -> bool{
+        self.current_piece.origin.1 -= 1; 
+        if self.is_valid_move(&self.current_piece) {
+            return true;
+        }
+        // didn't fit
+        self.current_piece.origin.1 += 1; // Move back up
+        return false;
+
     }
 
     // Serializes the game state as JSON
