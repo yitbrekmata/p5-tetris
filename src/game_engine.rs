@@ -1,8 +1,8 @@
 
 use crate::game_board::GameBoard;
-use crate::randomizer::{self, BagRandomizer};
+use crate::randomizer::BagRandomizer;
 use crate::parser::{Parser, KickTable};
-use crate::piece::{Piece, PieceDesc, Shape};
+use crate::piece::{Piece, PieceDesc, Shape, Point};
 
 
 pub struct GameEngine {
@@ -20,48 +20,45 @@ impl GameEngine  {
         let parser: Parser = Parser::new();
         let width = parser.config.width;
         let height = parser.config.height;
-        let board = vec![vec![0u8; width]; height];
 
         let shape_o = Shape::O(PieceDesc {
-            rotations: parser.tetrominoes["o"],
-            wall_kick: parser.wall_kicks[&KickTable::O]
+            rotations: parser.tetrominoes["o"].clone(),
+            wall_kick: parser.wall_kicks[&KickTable::O].clone()
         });
         let shape_i = Shape::I(PieceDesc {
-            rotations: parser.tetrominoes["i"],
-            wall_kick: parser.wall_kicks[&KickTable::I] 
+            rotations: parser.tetrominoes["i"].clone(),
+            wall_kick: parser.wall_kicks[&KickTable::I].clone() 
         });
         let shape_j = Shape::J(PieceDesc {
-            rotations: parser.tetrominoes["j"],
-            wall_kick: parser.wall_kicks[&KickTable::Normal] 
+            rotations: parser.tetrominoes["j"].clone(),
+            wall_kick: parser.wall_kicks[&KickTable::Normal].clone() 
         });
         let shape_l = Shape::L(PieceDesc {
-            rotations: parser.tetrominoes["l"],
-            wall_kick: parser.wall_kicks[&KickTable::Normal] 
+            rotations: parser.tetrominoes["l"].clone(),
+            wall_kick: parser.wall_kicks[&KickTable::Normal].clone() 
         });
         let shape_s = Shape::S(PieceDesc {
-            rotations: parser.tetrominoes["s"],
-            wall_kick: parser.wall_kicks[&KickTable::Normal] 
+            rotations: parser.tetrominoes["s"].clone(),
+            wall_kick: parser.wall_kicks[&KickTable::Normal].clone() 
         });
         let shape_t = Shape::T(PieceDesc {
-            rotations: parser.tetrominoes["t"],
-            wall_kick: parser.wall_kicks[&KickTable::Normal] 
+            rotations: parser.tetrominoes["t"].clone(),
+            wall_kick: parser.wall_kicks[&KickTable::Normal].clone() 
         });
         let shape_z = Shape::Z(PieceDesc {
-            rotations: parser.tetrominoes["z"],
-            wall_kick: parser.wall_kicks[&KickTable::Normal] 
+            rotations: parser.tetrominoes["z"].clone(),
+            wall_kick: parser.wall_kicks[&KickTable::Normal].clone() 
         });
 
 
         let shapes: Vec<Shape> = vec![shape_o, shape_i, shape_j, shape_l, shape_s, shape_t, shape_z];
 
-        let mut randomizer = BagRandomizer::from_parts(shapes.into_iter(), parser.config.random_seed);
+        let randomizer = BagRandomizer::from_parts(shapes.into_iter(), parser.config.random_seed);
 
         Self {
-            board: GameBoard {
-                state: board,
-                current_piece: *randomizer.cur(),
-                is_over: false
-            }, 
+            // cur() returns &Shape; clone it to get an owned Shape. Spawn at col 4, row 20.
+            // height + 4: extra hidden rows above the visible board for spawning.
+            board: GameBoard::new(Piece::new(randomizer.cur().clone(), Point(4, 20)), width, height + 4),
             randomizer: randomizer, 
             parser: parser, 
             frame_count: 0, 

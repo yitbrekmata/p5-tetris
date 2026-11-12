@@ -2,8 +2,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::fs;
+use crate::piece::Offset;
 
-pub type Offset = (i32, i32); // [x, y] arrays become tuples
 
 // config.json
 #[derive(Debug, Clone, Deserialize)]
@@ -17,7 +17,7 @@ pub struct Config {
 }
 
 // one entry in tetrominoes.json
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize)] // not Copy: contains a Vec
 pub struct TetrominoData {
     pub states: Vec<[Offset; 4]>, // 4 rotation states, 4 cells each
     pub wall_kick: KickTable,     // "Normal" / "I" / "O"

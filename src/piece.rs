@@ -1,24 +1,28 @@
 use crate::parser::{Kicks, TetrominoData};
+use serde::Deserialize;
 
-// (x, y) coordinates
-pub struct Point(u8, u8); 
+// (x, y) coordinates (i32 so moving below row 0 can't underflow)
+#[derive(Clone, Copy, Debug)]
+pub struct Point(pub i32, pub i32);
 
 // (x, y) offsets
-struct Offset(u8, u8);
+#[derive(Clone, Copy, Debug, Deserialize)] // Deserialize reads a JSON [x, y] array
+pub struct Offset(pub i32, pub i32);
 
 // offset of each cell in shape from shape origin for a given rotation
 struct Rotation(Offset, Offset, Offset, Offset);
 
 // Clockwise, Counterclockwise
-enum RotationCmd{C, W};
+pub enum RotationCmd{C, W}
 
 // @Kaleb in parser please use serde::json parse this, might have to edit format though
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug)] // not Copy: contains Vecs
 pub struct PieceDesc{
     pub rotations: TetrominoData, 
     pub wall_kick: Kicks
 }
 
+#[derive(Clone, Debug)]
 pub enum Shape {
     O(PieceDesc),
     I(PieceDesc),
@@ -29,10 +33,11 @@ pub enum Shape {
     T(PieceDesc)
 }
 
+#[derive(Clone, Debug)]
 pub struct Piece {
     shape: Shape,
     current_rotation: u8,
-    origin: Point
+    pub origin: Point
 }
 
 impl Piece {
@@ -45,8 +50,8 @@ impl Piece {
     }
 
     // Moves piece down by specified amount of rows. 
-    pub fn apply_gravity(&mut self, amount: u8){
-        self.origin += amount;
+    pub fn apply_gravity(&mut self, amount: i32){
+        self.origin.1 -= amount // .1 is y; row 0 is the bottom, so "down" decreases y
     }
 
     // Internal kick logic
@@ -58,31 +63,30 @@ impl Piece {
     fn rotate(&mut self, rotation: RotationCmd){
         match rotation{
             RotationCmd::C => self.current_rotation = (self.current_rotation + 1) % 4,
-            RotationCmd::W => self.current_rotation = (self.current_rotation - 1) % 4
+            RotationCmd::W => self.current_rotation = (self.current_rotation + 3) % 4 // +3 == -1 mod 4, avoids u8 underflow
         }
     }
 
-    pub fn apply_gravity(&mut self, amount: u8){ 
-        self.origin.1 += amount; // Assuming .1 is the y coordinate
-    }
-
-    fn kick(&mut self, test_number: u8){
-        todo!()
-    }
-    
     // Apply kick, return copy of self. Copy lets board test if the kick resulted in valid, and replace 
     // current piece if and only if the kicked position works with the board. Otherwise it can discard it. 
-    pub fn apply_kick(&mut self, rotation: RotationCmd, test_number: u8) -> Self{
-        let copy = self.clone();  // we cannot just do this if we do not implement clone/copy
+    pub fn apply_kick(&self, rotation: RotationCmd, test_number: u8) -> Self{
+        let mut copy = self.clone();
 
         copy.rotate(rotation);
         copy.kick(test_number);
         copy
     }
 
-    // Returns coordinates of each cell in this piece
-    pub fn get_cells(&self) -> [Point; 4]{
-        let rotation: Rotation = shape.shape.rotations[self.current_rotation]; 
-        [self.origin + rotation.0, self.origin + rotation.1, self.origin + rotation.2, self.origin + rotation.3]
+    fn desc(&self) -> &PieceDesc { // Description of the piece (i.e, its shape)
+        match &self.shape {
+            Shape::O(d) | Shape::I(d) | Shape::S(d) | Shape::Z(d)
+            | Shape::L(d) | Shape::J(d) | Shape::T(d) => d,
+        }
+    }
+
+    /// Board (col, row) of each of the 4 cells for the current rotation.
+    pub fn cells(&self) -> [(i32, i32); 4] {
+        let state = self.desc().rotations.states[self.current_rotation as usize];
+        state.map(|o| (self.origin.0 + o.0, self.origin.1 + o.1))
     }
 }

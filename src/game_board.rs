@@ -2,7 +2,7 @@
 use crate::piece::Piece;
 
 pub struct GameBoard{
-    pub game_matrix: [[u8; 10]; 20], 
+    pub game_matrix: Vec<Vec<u8>>, 
     pub current_piece: Piece,
     pub is_over: bool
 }
@@ -11,9 +11,10 @@ pub struct GameBoard{
 
 impl GameBoard {
 
-    pub fn new(first_piece: Piece) -> Self {
+    pub fn new(first_piece: Piece, width: usize, height: usize) -> Self {
+
         GameBoard {
-            game_matrix: [[0; 10]; 24],
+            game_matrix: vec![vec![0u8; width]; height],
             current_piece: first_piece,
             is_over: false,
         }
@@ -50,11 +51,11 @@ impl GameBoard {
             }
         }
         // TODO : Put into a helper?
-        let mut new_game_matrix = [[0u8; 10]; 24];
+        let mut new_game_matrix = vec![vec![0u8; 10]; 24];
         let mut new_row_idx = 0;
         for row in 0..24 {
             if !self.is_filled(row) {
-                new_game_matrix[new_row_idx] = self.game_matrix[row];
+                new_game_matrix[new_row_idx] = self.game_matrix[row].clone();
                 new_row_idx += 1;
             }
         }
@@ -82,7 +83,7 @@ impl GameBoard {
     
     /// Checks if the game is over <- A piece is locked on the 20th row
     pub fn is_terminated(&self) -> bool{
-        return self.is_over();
+        return self.is_over;
     }
 
     // returns true if moved down, false if it was unable to and reverts the move
@@ -98,8 +99,17 @@ impl GameBoard {
     }
 
     // Serializes the game state as JSON
-    pub fn serialize() -> ???{
-    
+    // Draws rows 21 (top) down to 0 as "o" (filled) / "." (empty).
+    // TODO: also draw current_piece once Piece exposes its cells.
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        for row in (0..22).rev() {
+            for col in 0..10 {
+                out.push(if self.game_matrix[row][col] == 1 { 'o' } else { '.' });
+            }
+            out.push('\n');
+        }
+        out
     }
 }
 
