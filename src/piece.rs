@@ -44,14 +44,25 @@ impl Piece {
         }
     }
 
-    pub fn rotate(&mut self, rotation: RotationCmd){
+    // Moves piece down by specified amount of rows. 
+    pub fn apply_gravity(&mut self, amount: u8){
+        self.origin += amount;
+    }
+
+    // Internal kick logic
+    fn kick(&mut self, test_number: u8){
+        todo!()
+    }
+
+    // Internal rotation logic
+    fn rotate(&mut self, rotation: RotationCmd){
         match rotation{
             RotationCmd::C => self.current_rotation = (self.current_rotation + 1) % 4,
             RotationCmd::W => self.current_rotation = (self.current_rotation - 1) % 4
         }
     }
 
-    pub fn apply_gravity(&mut self, amount: u8){ // Also dont we want to just subtract by one
+    pub fn apply_gravity(&mut self, amount: u8){ 
         self.origin.1 += amount; // Assuming .1 is the y coordinate
     }
 
@@ -65,6 +76,13 @@ impl Piece {
         let copy = self.clone();  // we cannot just do this if we do not implement clone/copy
 
         copy.rotate(rotation);
-        copy.kick()
+        copy.kick(test_number);
+        copy
+    }
+
+    // Returns coordinates of each cell in this piece
+    pub fn get_cells(&self) -> [Point; 4]{
+        let rotation: Rotation = shape.shape.rotations[self.current_rotation]; 
+        [self.origin + rotation.0, self.origin + rotation.1, self.origin + rotation.2, self.origin + rotation.3]
     }
 }
