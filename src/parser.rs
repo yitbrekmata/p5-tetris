@@ -40,7 +40,7 @@ pub struct Kicks {
 }
 
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum Move {
     C,
     W,

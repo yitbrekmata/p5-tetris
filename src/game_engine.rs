@@ -59,7 +59,7 @@ impl GameEngine  {
         Self {
             // cur() returns &Shape; clone it to get an owned Shape. Spawn at col 4, row 20.
             // height + 4: extra hidden rows above the visible board for spawning.
-            board: GameBoard::new(Piece::new(randomizer.cur().clone(), Point(0, 4)), width, height + 4),
+            board: GameBoard::new(Piece::new(randomizer.cur().clone(), Point(4, 0)), width, height),
             randomizer: randomizer, 
             parser: parser, 
             frame_count: 0, 
@@ -78,20 +78,22 @@ impl GameEngine  {
             Move::L => self.board.move_left(), 
             Move::R => self.board.move_right(), 
             Move::D => self.board.move_down(), 
-            Move::H => true, 
+            Move::H => self.board.hard_down(),
             Move::E => true,
         }; 
 
+        // Do we still apply gravity if user forecefully moved down? 
         self.frame_count += 1; 
         if self.frame_count >= self.parser.config.gravity {
             self.board.move_down(); 
         }
 
-        if self.frame_count >= self.parser.config.lock_delay {
+        if !self.board.can_move_down() && self.frame_count >= self.parser.config.lock_delay {
             self.randomizer.next(); 
             let shape = self.randomizer.cur().clone(); 
 
             self.board.lock_piece(Piece::new(shape, Point(4, 0)));
+            self.frame_count = 0;
         }
     }
 

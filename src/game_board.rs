@@ -22,8 +22,8 @@ impl GameBoard {
     
     /// Returns true if a row is filled
     pub fn is_filled(&self, row_idx: usize) -> bool {
-        for i in 0..self.game_matrix[0].len() {
-            if self.game_matrix[row_idx][i] != 1 { // All tiles in the row must be lcoked
+        for col in 0..self.game_matrix[0].len() {
+            if self.game_matrix[row_idx][col] != 1 { // All tiles in the row must be lcoked
                     return false;
             }
         }
@@ -62,12 +62,12 @@ impl GameBoard {
         }
 
         // TODO : Put into a helper?
-        let mut new_game_matrix = vec![vec![0u8; self.game_matrix.len()]; self.game_matrix[0].len()];
-        let mut new_row_idx = self.game_matrix[0].len();
-        for row in 0..self.game_matrix[0].len() {
+        let mut new_game_matrix = vec![vec![0u8; self.game_matrix[0].len()]; self.game_matrix.len()];
+        let mut new_row_idx = self.game_matrix.len();
+        for row in (0..self.game_matrix.len()).rev() {
             if !self.is_filled(row) {
-                new_game_matrix[new_row_idx] = self.game_matrix[row].clone();
-                new_row_idx += 1;
+                new_game_matrix[new_row_idx - 1] = self.game_matrix[row].clone();
+                new_row_idx -= 1;
             }
         }
         self.game_matrix = new_game_matrix;
@@ -82,7 +82,7 @@ impl GameBoard {
         for i in 0..NUM_CELLS {
             let col = cells[i].0; // current column of cur block
             let row = cells[i].1; // current row of cur block
-            if col < 0 || col >= self.game_matrix.len() as i32 || row < 0 || row >= self.game_matrix[0].len() as i32 { 
+            if row < 0 || row >= self.game_matrix.len() as i32 || col < 0 || col >= self.game_matrix[0].len() as i32 { 
                 return false; // not on the board
             }
             if self.game_matrix[row as usize][col as usize] == 1 {
@@ -112,6 +112,24 @@ impl GameBoard {
         }
 
         return false;
+    }
+
+    pub fn can_move_down(&self) -> bool{
+        let mut potential_piece = self.current_piece.clone(); 
+        potential_piece.apply_gravity(1);
+
+        self.is_valid_move(&potential_piece)
+    }
+
+    // TODO: Figure out return values on these
+    pub fn hard_down(&mut self) -> bool{
+        loop{
+            if !self.move_down(){
+                break; 
+            }
+        }
+
+        false
     }
 
     pub fn move_right(&mut self) -> bool{
@@ -155,9 +173,9 @@ impl GameBoard {
     // TODO: also draw current_piece once Piece exposes its cells.
     pub fn serialize(&self) -> String {
         let mut out = String::new();
-        for row in (0..22).rev() {
-            for col in 0..10 {
-                out.push(if self.game_matrix[row][col] == 1 || self.current_piece.cells().contains(&(row as i32, col as i32)){ 'o' } else { '.' });
+        for row in 0..self.game_matrix.len() {
+            for col in 0..self.game_matrix[0].len() {
+                out.push(if self.game_matrix[row][col] == 1 || self.current_piece.cells().contains(&(col as i32, row as i32)){ 'o' } else { '.' });
             }
             out.push('\n');
         }
