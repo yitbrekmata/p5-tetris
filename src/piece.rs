@@ -15,6 +15,8 @@ struct Rotation(Offset, Offset, Offset, Offset);
 // Clockwise, Counterclockwise
 pub enum RotationCmd{C, W}
 
+pub const NUM_CELLS: usize = 4;
+
 // @Kaleb in parser please use serde::json parse this, might have to edit format though
 #[derive(Clone, Debug)] // not Copy: contains Vecs
 pub struct PieceDesc{
