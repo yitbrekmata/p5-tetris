@@ -6,7 +6,7 @@ use serde::Deserialize;
 pub struct Point(pub i32, pub i32);
 
 // (x, y) offsets
-#[derive(Clone, Copy, Debug, Deserialize)] // Deserialize reads a JSON [x, y] array
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)] // Deserialize reads a JSON [x, y] array
 pub struct Offset(pub i32, pub i32);
 
 // offset of each cell in shape from shape origin for a given rotation
@@ -60,7 +60,7 @@ impl Piece {
     }
 
     // Internal rotation logic
-    fn rotate(&mut self, rotation: RotationCmd){
+    pub fn rotate(&mut self, rotation: RotationCmd){
         match rotation{
             RotationCmd::C => self.current_rotation = (self.current_rotation + 1) % 4,
             RotationCmd::W => self.current_rotation = (self.current_rotation + 3) % 4 // +3 == -1 mod 4, avoids u8 underflow
@@ -82,6 +82,14 @@ impl Piece {
             Shape::O(d) | Shape::I(d) | Shape::S(d) | Shape::Z(d)
             | Shape::L(d) | Shape::J(d) | Shape::T(d) => d,
         }
+    }
+
+    pub fn move_left(&mut self){
+        self.origin.0 -= 1; 
+    }
+
+    pub fn move_right(&mut self){
+        self.origin.0 += 1; 
     }
 
     /// Board (col, row) of each of the 4 cells for the current rotation.

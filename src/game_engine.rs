@@ -58,7 +58,7 @@ impl GameEngine  {
         Self {
             // cur() returns &Shape; clone it to get an owned Shape. Spawn at col 4, row 20.
             // height + 4: extra hidden rows above the visible board for spawning.
-            board: GameBoard::new(Piece::new(randomizer.cur().clone(), Point(4, 20)), width, height + 4),
+            board: GameBoard::new(Piece::new(randomizer.cur().clone(), Point(0, 4)), width, height + 4),
             randomizer: randomizer, 
             parser: parser, 
             frame_count: 0, 
@@ -68,13 +68,33 @@ impl GameEngine  {
     }
 
     // ADVANCE FRAME METHOD?
-    pub fn advance_frame(&mut self, piece: Piece){
-        self.frame_count += 1;
-        if self.frame_count >= 20 { // activate gravity
-            self.board.move_down();
-            self.frame_count = 0;
-        } else if self.frame_count >= 15 { // activate lock
-            self.board.lock_piece(piece);
-        } 
+    pub fn advance_frame(&mut self, cmd: Move){
+
+        // Quick handler I had to write, formalize later.
+        match cmd{
+            Move::C => self.board.rotate_piece(RotationCmd::C), 
+            Move::W => self.board.rotate_piece(RotationCmd::W), 
+            Move::L => self.board.move_left(), 
+            Move::R => self.board.move_right(), 
+            Move::D => self.board.move_down(), 
+            Move::H => true, 
+            Move::E => true,
+        }; 
+
+        self.frame_count += 1; 
+        if self.frame_count >= self.parser.config.gravity {
+            self.board.move_down(); 
+        }
+
+        if self.frame_count >= self.parser.config.lock_delay {
+            self.randomizer.next(); 
+            let shape = self.randomizer.cur().clone(); 
+
+            self.board.lock_piece(Piece::new(shape, Point(4, 0)));
+        }
+    }
+
+    pub fn board_state(&self) -> String{
+        self.board.serialize()
     }
 }

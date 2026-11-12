@@ -12,7 +12,6 @@ pub struct GameBoard{
 impl GameBoard {
 
     pub fn new(first_piece: Piece, width: usize, height: usize) -> Self {
-
         GameBoard {
             game_matrix: vec![vec![0u8; width]; height],
             current_piece: first_piece,
@@ -25,17 +24,27 @@ impl GameBoard {
         for i in 0..10 {
             if self.game_matrix[row_idx][i] != 1{ // All tiles in the row must be lcoked
                     return false;
-                }
+            }
         }
         true
     }
     
-    /// Adds newpiece as current falling piece
-    /// and automatically replaces w/ new falling piece
+    /// Locks the currently falling  current falling piece and automatically 
+    /// replace the previously falling piece with a new piece. 
+    /// 
+    /// # Arguments
+    /// * `next_piece` - The next piece that replaces the currently falling piece 
+    /// 
+    /// # Examples
+    /// game_board.lock_piece(next_piece); 
+    /// 
     pub fn lock_piece(&mut self, next_piece: Piece){
-        let cells = self.current_piece.cells();
-        // We need to mark the cells of current piece as locked, check if a line has been filled, and go to next piece
 
+        // Fetches coordinates of the four cells current piece occupies
+        // on the game board. Should be computed using origin and offset. 
+        let cells = self.current_piece.cells();
+
+        // We need to mark the cells of current piece as locked, check if a line has been filled, and go to next piece
         for i in 0..4 { // Mark the cells of current piece as locked
             let col = cells[i].0 as usize;
             let row = cells[i].1 as usize;
@@ -43,17 +52,18 @@ impl GameBoard {
         }
 
 
-        // I think spec said before you clear the lines, double check to make sure the next piece won't be going over all ready
+        // Checks if any cell has gone over row 20. If yes, signal end of game. 
         for i in 0..4 {
             if cells[i].1 >= 20 {
                 self.is_over = true;
                 return;
             }
         }
+
         // TODO : Put into a helper?
-        let mut new_game_matrix = vec![vec![0u8; 10]; 24];
+        let mut new_game_matrix = vec![vec![0u8; 10]; 20];
         let mut new_row_idx = 0;
-        for row in 0..24 {
+        for row in 0..20 {
             if !self.is_filled(row) {
                 new_game_matrix[new_row_idx] = self.game_matrix[row].clone();
                 new_row_idx += 1;
@@ -71,7 +81,7 @@ impl GameBoard {
         for i in 0..4 {
             let col = cells[i].0; // current column of cur block
             let row = cells[i].1; // current row of cur block
-            if col < 0 || col >= 10 || row < 0 || row >= 24 as i32 { // I put row >= 24, which is the actuall number of cells, beyond the 20 
+            if col < 0 || col >= 10 || row < 0 || row >= 20 as i32 { // I put row >= 24, which is the actuall number of cells, beyond the 20 
                 return false; // not on the board
             }
             if self.game_matrix[row as usize][col as usize] == 1 {
@@ -86,16 +96,58 @@ impl GameBoard {
         return self.is_over;
     }
 
-    // returns true if moved down, false if it was unable to and reverts the move
+    /// Checks to see if applying gravity to a piece overlaps with other pieces or goes
+    /// out of bounds. If yes, do not apply gravity. If not then apply gravity. 
+    /// 
+    /// #Returns 
+    /// A boolean indicating if the gravity was applied or not. 
     pub fn move_down(&mut self) -> bool{
-        self.current_piece.origin.1 -= 1; 
-        if self.is_valid_move(&self.current_piece) {
+        let mut potential_piece = self.current_piece.clone(); 
+        potential_piece.apply_gravity(1);
+        
+        if self.is_valid_move(&potential_piece) {
+            self.current_piece.apply_gravity(1); 
             return true;
         }
-        // didn't fit
-        self.current_piece.origin.1 += 1; // Move back up
-        return false;
 
+        return false;
+    }
+
+    pub fn move_right(&mut self) -> bool{
+        let mut potential_piece = self.current_piece.clone(); 
+        potential_piece.move_right(); 
+
+        if self.is_valid_move(&potential_piece){
+            self.current_piece.move_right(); 
+            return true; 
+        }
+
+        return false;
+    }
+
+
+    pub fn move_left(&mut self) -> bool{
+        let mut potential_piece = self.current_piece.clone(); 
+        potential_piece.move_left(); 
+
+        if self.is_valid_move(&potential_piece){
+            self.current_piece.move_left(); 
+            return true; 
+        }
+
+        return false;
+    }
+
+    pub fn rotate_piece(&mut self, rotation: RotationCmd) -> bool{
+        let mut potential_piece = self.current_piece.clone(); 
+        potential_piece.rotate(rotation); 
+
+        if self.is_valid_move(&potential_piece){
+            self.current_piece.rotate(rotation); 
+            return true; 
+        }
+
+        return false;
     }
 
     // Serializes the game state as JSON
@@ -105,7 +157,7 @@ impl GameBoard {
         let mut out = String::new();
         for row in (0..22).rev() {
             for col in 0..10 {
-                out.push(if self.game_matrix[row][col] == 1 { 'o' } else { '.' });
+                out.push(if self.game_matrix[row][col] == 1 || self.current_piece.cells().contains(&(row as i32, col as i32)){ 'o' } else { '.' });
             }
             out.push('\n');
         }

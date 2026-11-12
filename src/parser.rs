@@ -10,14 +10,14 @@ use crate::piece::Offset;
 pub struct Config {
     pub width: usize,
     pub height: usize,
-    pub gravity: u32,
-    pub gravity_decrease: u32,
-    pub lock_delay: u32,
+    pub gravity: u8,
+    pub gravity_decrease: u8,
+    pub lock_delay: u8,
     pub random_seed: [u8; 16],
 }
 
 // one entry in tetrominoes.json
-#[derive(Debug, Clone, Deserialize)] // not Copy: contains a Vec
+#[derive(Debug, Clone, Deserialize, PartialEq)] // not Copy: contains a Vec
 pub struct TetrominoData {
     pub states: Vec<[Offset; 4]>, // 4 rotation states, 4 cells each
     pub wall_kick: KickTable,     // "Normal" / "I" / "O"

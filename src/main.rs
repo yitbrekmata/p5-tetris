@@ -1,3 +1,15 @@
+use p5_tetris::game_board; 
+use p5_tetris::parser::{Parser}; 
+use p5_tetris::game_engine::{GameEngine};
+
 fn main() {
-    println!("Hello");
+    let parser = Parser::new(); 
+
+    // Read moves
+
+    let mut engine = GameEngine::new();
+    engine.advance_frame();
+
+    println!("{}", engine.board_state());
+
 }
