@@ -3,7 +3,7 @@ use p5_tetris::piece::{Offset};
 
 #[test]
 fn test_parser_o(){
-    let parser = Parser::new();
+    let parser = Parser::new("test1.txt");
     
     let o_type = parser.piece("o"); 
 

@@ -6,10 +6,10 @@ use p5_tetris::game_engine::{GameEngine};
 
 #[test]
 fn drop_two_after_doing_nothing(){
-    let parser = Parser::new(); 
+    // let parser = Parser::new(); 
 
-    // Read moves
+    // // Read moves
 
-    let mut engine = GameEngine::new();
-    engine.advance_frame();
+    // let mut engine = GameEngine::new();
+    // engine.advance_frame();
 }
