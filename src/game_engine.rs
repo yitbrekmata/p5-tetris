@@ -16,8 +16,8 @@ pub struct GameEngine {
 
 impl GameEngine  {
     // Instantiates a parser, gameboard, randomizer_bag
-    pub fn new() -> Self{
-        let parser: Parser = Parser::new();
+    pub fn new(file_name: &str) -> Self{
+        let parser: Parser = Parser::new(file_name);
         let width = parser.config.width;
         let height = parser.config.height;
 

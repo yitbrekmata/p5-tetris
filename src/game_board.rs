@@ -102,7 +102,7 @@ impl GameBoard {
     // TODO: also draw current_piece once Piece exposes its cells.
     pub fn serialize(&self) -> String {
         let mut out = String::new();
-        for row in (0..self.game_matrix.len()).rev() {
+        for row in (0..(self.game_matrix.len() + 2)).rev() {
             for col in 0..self.game_matrix[0].len() {
                 out.push(if self.game_matrix[row][col] == 1 { 'o' } else { '.' });
             }

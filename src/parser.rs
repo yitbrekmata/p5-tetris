@@ -39,22 +39,60 @@ pub struct Kicks {
     pub l: Vec<Offset>,
 }
 
+
+pub enum Move {
+    C,
+    W,
+    L,
+    R,
+    D,
+    H,
+    E,
+}
+
 pub struct Parser {
     pub config: Config,
     pub tetrominoes: HashMap<String, TetrominoData>,
     pub wall_kicks: HashMap<KickTable, Kicks>,
+    pub move_list: Vec<Move>,
 }
 
 impl Parser {
-    pub fn new() -> Self {
+    pub fn new(move_file_name: &str) -> Self {
         let config: Config = serde_json::from_str(&Self::read("config.json")).expect("bad config.json");
         let tetrominoes: HashMap<String, TetrominoData> = serde_json::from_str(&Self::read("tetrominoes.json")).expect("bad tetrominoes.json");
         let wall_kicks: HashMap<KickTable, Kicks> =serde_json::from_str(&Self::read("wall_kicks.json")).expect("bad wall_kicks.json");
+
+        let move_buffer = &Self::read(move_file_name);
+        let mut move_list: Vec<Move> = Vec::new();
+
+        let chars: Vec<char> = move_buffer
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+
+        for char in chars {
+            let cur_move: Move = match char.to_ascii_lowercase() {
+                'c' => Move::C,
+                'w' => Move::W,
+                'l' => Move::L,
+                'r' => Move::R,
+                'd' => Move::D,
+                'h' => Move::H,
+                'e' => Move::E,
+                _ => Move::E,
+            };
+
+            move_list.push(cur_move);
+        }
+
+        
+
     
-        Parser { config, tetrominoes, wall_kicks }
+        Parser { config, tetrominoes, wall_kicks, move_list }
     }
 
-        fn read(file: &str) -> String {
+    fn read(file: &str) -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join(file);
         fs::read_to_string(&path).expect("couldn't read file")
     }
