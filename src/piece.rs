@@ -13,6 +13,7 @@ pub struct Offset(pub i32, pub i32);
 struct Rotation(Offset, Offset, Offset, Offset);
 
 // Clockwise, Counterclockwise
+#[derive(Clone, Copy, PartialEq)]
 pub enum RotationCmd{C, W}
 
 pub const NUM_CELLS: usize = 4;

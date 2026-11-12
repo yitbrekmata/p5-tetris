@@ -1,6 +1,7 @@
 // import piece from here
 use crate::piece::{Piece, NUM_CELLS};
-
+use crate::parser::Move;
+use crate::piece::RotationCmd;
 pub struct GameBoard{
     pub game_matrix: Vec<Vec<u8>>, 
     pub current_piece: Piece,
@@ -140,7 +141,7 @@ impl GameBoard {
 
     pub fn rotate_piece(&mut self, rotation: RotationCmd) -> bool{
         let mut potential_piece = self.current_piece.clone(); 
-        potential_piece.rotate(rotation); 
+        potential_piece.rotate(rotation.clone()); 
 
         if self.is_valid_move(&potential_piece){
             self.current_piece.rotate(rotation); 

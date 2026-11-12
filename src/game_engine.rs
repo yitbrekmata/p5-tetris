@@ -3,12 +3,13 @@ use crate::game_board::GameBoard;
 use crate::randomizer::BagRandomizer;
 use crate::parser::{Parser, KickTable};
 use crate::piece::{Piece, PieceDesc, Shape, Point};
-
+use crate::parser::Move;
+use crate::piece::RotationCmd;
 
 pub struct GameEngine {
     board: GameBoard, 
     randomizer: BagRandomizer<Shape>, 
-    parser: Parser, 
+    pub parser: Parser, 
     frame_count: u8, 
     is_valid: bool, 
 }
