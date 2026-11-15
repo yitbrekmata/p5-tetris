@@ -1,7 +1,22 @@
 // import piece from here
 use crate::piece::{Piece, NUM_CELLS};
-use crate::parser::Move;
+use crate::game_engine::Move;
 use crate::piece::RotationCmd;
+use serde::{Deserialize, Serialize};
+
+/// Keeps track of the current 10x20 Tetris board state. 
+/// 
+/// Includes the currently falling piece, a matrix representation 
+/// of locked pieces, and a flag that indicates if the game has ended. 
+/// 
+/// The board also exposes logic to move the currently falling piece, check if 
+/// the game has ended, serialize the current board state, and check for game states. 
+/// 
+/// # Fields 
+/// 
+/// * `game_matrix` - The matrix representation of the game board. 
+/// * `current_piece` - The currently falling piece.
+/// * `is_over` - Flag indicating if game has ended (if there is a piece over the top row).
 pub struct GameBoard{
     pub game_matrix: Vec<Vec<u8>>, 
     pub current_piece: Piece,
@@ -12,6 +27,17 @@ pub struct GameBoard{
 
 impl GameBoard {
 
+    /// Initializes the game board. 
+    /// 
+    /// # Arguments 
+    /// 
+    /// * `first_piece` - The first falling piece of the game. 
+    /// * `width` - Width of the board 
+    /// * `height` - Height of the board
+    /// 
+    /// # Returns 
+    /// 
+    /// The newly initialized GameBoard with the specified configurations. 
     pub fn new(first_piece: Piece, width: usize, height: usize) -> Self {
         GameBoard {
             game_matrix: vec![vec![0u8; width]; height],
@@ -20,7 +46,12 @@ impl GameBoard {
         }
     }
     
-    /// Returns true if a row is filled
+    /// Checks if the specified row is full. 
+    /// 
+    /// # Arguments 
+    /// * `row_idx` - The row to check for fullness 
+    /// 
+    /// Returns true if the row is filled, false otherwise. 
     pub fn is_filled(&self, row_idx: usize) -> bool {
         for col in 0..self.game_matrix[0].len() {
             if self.game_matrix[row_idx][col] != 1 { // All tiles in the row must be lcoked
@@ -30,14 +61,11 @@ impl GameBoard {
         true
     }
     
-    /// Locks the currently falling  current falling piece and automatically 
-    /// replace the previously falling piece with a new piece. 
+    /// Locks the currently falling tetromino in place, removes rows that are made 
+    /// to be full as a result of placement, and makes `next_piece` the new falling piece. 
     /// 
     /// # Arguments
-    /// * `next_piece` - The next piece that replaces the currently falling piece 
-    /// 
-    /// # Examples
-    /// game_board.lock_piece(next_piece); 
+    /// * `next_piece` - The next falling piece.
     /// 
     pub fn lock_piece(&mut self, next_piece: Piece){
 
@@ -55,13 +83,12 @@ impl GameBoard {
 
         // I think spec said before you clear the lines, double check to make sure the next piece won't be going over all ready
         for i in 0..NUM_CELLS {
-            if cells[i].1 >= self.game_matrix.len() as i32 {
+            if cells[i].1 < 0 { 
                 self.is_over = true;
                 return;
             }
         }
 
-        // TODO : Put into a helper?
         let mut new_game_matrix = vec![vec![0u8; self.game_matrix[0].len()]; self.game_matrix.len()];
         let mut new_row_idx = self.game_matrix.len();
         for row in (0..self.game_matrix.len()).rev() {
@@ -72,10 +99,12 @@ impl GameBoard {
         }
         self.game_matrix = new_game_matrix;
         self.current_piece = next_piece;
-
     }
     
-    // Returns true if a piece struct can be placed into a board, as it currently is
+    /// Checks if the specified `piece` can be placed on the board without 
+    /// overlapping with locked pieces or going out of bounds. 
+    /// 
+    /// Returns true if the placement is possible, false otherwise. 
     pub fn is_valid_move(&self, piece : &Piece) -> bool { 
         let cells = piece.cells();
 
@@ -92,16 +121,17 @@ impl GameBoard {
         true // valid placement
     }
     
-    /// Checks if the game is over <- A piece is locked on the 20th row
+    /// A getter method that checks if the game is over. 
+    /// 
+    /// Returns true if the game is over, false otherwise. 
     pub fn is_terminated(&self) -> bool{
         return self.is_over;
     }
 
-    /// Checks to see if applying gravity to a piece overlaps with other pieces or goes
-    /// out of bounds. If yes, do not apply gravity. If not then apply gravity. 
+    /// Forces the currently moving piece down by one unit 
+    /// if there is space below it.  
     /// 
-    /// #Returns 
-    /// A boolean indicating if the gravity was applied or not. 
+    /// Returns true if the move was applied, false otherwise.  
     pub fn move_down(&mut self) -> bool{
         let mut potential_piece = self.current_piece.clone(); 
         potential_piece.apply_gravity(1);
@@ -114,6 +144,10 @@ impl GameBoard {
         return false;
     }
 
+    /// Checks if the currently falling piece has space to 
+    /// be forced down. 
+    /// 
+    /// Returns true if the piece has room to fall, false otherwise. 
     pub fn can_move_down(&self) -> bool{
         let mut potential_piece = self.current_piece.clone(); 
         potential_piece.apply_gravity(1);
@@ -121,17 +155,27 @@ impl GameBoard {
         self.is_valid_move(&potential_piece)
     }
 
-    // TODO: Figure out return values on these
+    /// Forces the currently falling tetromino as far down the board as possible. 
+    /// 
+    /// Returns true if the piece was moved at least one unit, false otherwise. 
     pub fn hard_down(&mut self) -> bool{
+        if !self.move_down(){
+            return false; 
+        }
+
         loop{
             if !self.move_down(){
                 break; 
             }
         }
 
-        false
+        true
     }
 
+    /// Forces the currently moving piece right by one unit 
+    /// if there is space. 
+    /// 
+    /// Returns true if the move was applied, false otherwise.  
     pub fn move_right(&mut self) -> bool{
         let mut potential_piece = self.current_piece.clone(); 
         potential_piece.move_right(); 
@@ -144,7 +188,10 @@ impl GameBoard {
         return false;
     }
 
-
+    /// Forces the currently moving piece left by one unit 
+    /// if there is space. 
+    /// 
+    /// Returns true if the move was applied, false otherwise.  
     pub fn move_left(&mut self) -> bool{
         let mut potential_piece = self.current_piece.clone(); 
         potential_piece.move_left(); 
@@ -157,6 +204,9 @@ impl GameBoard {
         return false;
     }
 
+    /// If possible, rotates the currently moving piece by the specified `rotation`. 
+    /// 
+    /// Returns true if the rotation was applied, false otherwise.  
     pub fn rotate_piece(&mut self, rotation: RotationCmd) -> bool{
         let mut potential_piece = self.current_piece.clone(); 
         potential_piece.rotate(rotation.clone()); 
@@ -169,13 +219,15 @@ impl GameBoard {
         return false;
     }
 
-    // Serializes the game state as JSON
-    // TODO: also draw current_piece once Piece exposes its cells.
+    /// Converts the pieces on the game board into a String. 
+    /// Can be printed out or sent over the network. 
+    /// 
+    /// Returns the serialized game board as a String. 
     pub fn serialize(&self) -> String {
         let mut out = String::new();
         for row in 0..self.game_matrix.len() {
             for col in 0..self.game_matrix[0].len() {
-                out.push(if self.game_matrix[row][col] == 1 || self.current_piece.cells().contains(&(col as i32, row as i32)){ 'o' } else { '.' });
+                out.push(if self.game_matrix[row][col] == 1 || self.current_piece.cells().contains(&(col as i32, row as i32)){ 'x' } else { 'o' });
             }
             out.push('\n');
         }
