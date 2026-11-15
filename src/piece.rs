@@ -46,7 +46,8 @@ pub enum KickType {
     O,
 }
 
-type KickOffset = Vec<Offset>;
+// The number of kick offsets available for a given rotation are variable. 
+pub type KickOffset = Vec<Offset>;
 
 /// Each kick describes an offset for the origin to experience
 /// for a "kick" to occur. Each index in the vector corresponds to a
@@ -95,14 +96,10 @@ impl Piece {
         }
     }
 
-    // Apply kick, return copy of self. Copy lets board test if the kick resulted in valid, and replace 
-    // current piece if and only if the kicked position works with the board. Otherwise it can discard it. 
-    pub fn apply_kick(&self, rotation: RotationCmd, test_number: u8) -> Self{
-        let mut copy = self.clone();
-
-        copy.rotate(rotation);
-        copy.kick(test_number);
-        copy
+    /// Accepts an origin offset in order to apply a kick to the current piece. 
+    pub fn apply_kick(&mut self, offset: Offset){
+        self.origin.0 += offset.0; 
+        self.origin.1 += offset.1; 
     }
 
     pub fn move_left(&mut self){

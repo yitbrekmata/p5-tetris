@@ -133,10 +133,10 @@ impl GameEngine  {
         
         match cmd{
             Move::C => {
-                self.board.rotate_piece(RotationCmd::C);
+                self.board.rotate_piece(RotationCmd::C, &self.game_config.wall_kicks);
             }
             Move::W => {
-                self.board.rotate_piece(RotationCmd::W);
+                self.board.rotate_piece(RotationCmd::W, &self.game_config.wall_kicks);
             } 
             Move::L => {
                 self.board.move_left();

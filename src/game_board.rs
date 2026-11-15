@@ -1,7 +1,7 @@
 // import piece from here
 use crate::piece::{Piece, NUM_CELLS};
-use crate::game_engine::Move;
-use crate::piece::RotationCmd;
+use crate::game_engine::{Move, KickTable};
+use crate::piece::{RotationCmd, KickType, KickOffsets, KickOffset};
 use serde::{Deserialize, Serialize};
 
 /// Keeps track of the current 10x20 Tetris board state. 
@@ -90,11 +90,11 @@ impl GameBoard {
         }
 
         let mut new_game_matrix = vec![vec![0u8; self.game_matrix[0].len()]; self.game_matrix.len()];
-        let mut new_row_idx = self.game_matrix.len();
-        for row in (0..self.game_matrix.len()).rev() {
+        let mut new_row_idx = 0;
+        for row in 0..self.game_matrix.len(){
             if !self.is_filled(row) {
-                new_game_matrix[new_row_idx - 1] = self.game_matrix[row].clone();
-                new_row_idx -= 1;
+                new_game_matrix[new_row_idx] = self.game_matrix[row].clone();
+                new_row_idx += 1;
             }
         }
         self.game_matrix = new_game_matrix;
@@ -204,16 +204,33 @@ impl GameBoard {
         return false;
     }
 
-    /// If possible, rotates the currently moving piece by the specified `rotation`. 
+    /// If possible, rotates the currently moving piece by the specified `rotation`. Checks 
+    /// the possible kicks for this piece as well, selects the first one that fits the board.
     /// 
     /// Returns true if the rotation was applied, false otherwise.  
-    pub fn rotate_piece(&mut self, rotation: RotationCmd) -> bool{
-        let mut potential_piece = self.current_piece.clone(); 
-        potential_piece.rotate(rotation.clone()); 
+    pub fn rotate_piece(&mut self, rotation: RotationCmd, kick_table: &KickTable) -> bool{
+        let mut rotated_piece = self.current_piece.clone(); 
+        rotated_piece.rotate(rotation.clone()); 
 
-        if self.is_valid_move(&potential_piece){
-            self.current_piece.rotate(rotation); 
-            return true; 
+        let rotations_to_kicks = &kick_table[&rotated_piece.tetromino.wall_kick];
+        let kicks = match rotated_piece.current_rotation{
+            0 => &rotations_to_kicks.o, 
+            1 => &rotations_to_kicks.r, 
+            2 => &rotations_to_kicks.t, 
+            3 => &rotations_to_kicks.l, 
+            _ => &vec![]
+        };
+        
+        for kick in kicks{
+            let mut potential_piece=  rotated_piece.clone();
+            potential_piece.apply_kick(kick.clone());
+
+            if self.is_valid_move(&potential_piece){
+                self.current_piece.rotate(rotation); 
+                self.current_piece.apply_kick(kick.clone()); 
+
+                return true; 
+            }
         }
 
         return false;
@@ -229,7 +246,7 @@ impl GameBoard {
             for col in 0..self.game_matrix[0].len() {
                 out.push(if self.game_matrix[row][col] == 1 || self.current_piece.cells().contains(&(col as i32, row as i32)){ 'o' } else { '.' });
             }
-            out.push('\r'); out.push('\n');
+            out.push('\n');
         }
         out
     }
