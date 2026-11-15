@@ -3,3 +3,4 @@ pub mod game_engine;
 pub mod piece;
 pub mod parser;
 pub mod randomizer;
+pub mod bot;
