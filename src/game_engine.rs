@@ -7,6 +7,9 @@ use crate::piece::RotationCmd;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+const INIT_X : i32 = 4; 
+const INIT_Y : i32 = 20; 
+
 // config.json
 #[derive(Debug, Clone, Deserialize)]
 pub struct BoardConfig {
@@ -90,7 +93,7 @@ impl GameEngine  {
         Self {
             // cur() returns &Shape; clone it to get an owned Shape. Spawn at col 4, row 20.
             // height + 4: extra hidden rows above the visible board for spawning.
-            board: GameBoard::new(Piece::new(randomizer.cur().clone(), Point(4, 0)), width, height),
+            board: GameBoard::new(Piece::new(randomizer.cur().clone(), Point(INIT_X, INIT_Y)), width, height),
             randomizer: randomizer, 
             game_config: game_config,
             frame_count: 0
@@ -101,16 +104,14 @@ impl GameEngine  {
     // Returns the a vector of Tetrominoes which is the bag we shuffle through in our game engine
     fn make_bag(game_config: &GameConfig) -> Vec<Tetromino> {
         let mut bag = Vec::new(); 
-
+        
         bag.push(game_config.tetrominoes["i"].clone()); 
         bag.push(game_config.tetrominoes["j"].clone()); 
         bag.push(game_config.tetrominoes["l"].clone()); 
         bag.push(game_config.tetrominoes["o"].clone()); 
         bag.push(game_config.tetrominoes["s"].clone()); 
-        bag.push(game_config.tetrominoes["z"].clone()); 
         bag.push(game_config.tetrominoes["t"].clone()); 
-
-        
+        bag.push(game_config.tetrominoes["z"].clone()); 
         
         bag
     }
@@ -127,28 +128,50 @@ impl GameEngine  {
             return; 
         }
         
+        // The "D" command can temporarily decrease gravity by a set amount! 
+        let mut gravity_decrease = 0; 
+        
         match cmd{
-            Move::C => self.board.rotate_piece(RotationCmd::C), 
-            Move::W => self.board.rotate_piece(RotationCmd::W), 
-            Move::L => self.board.move_left(), 
-            Move::R => self.board.move_right(), 
-            Move::D => self.board.move_down(), 
-            Move::H => self.board.hard_down(),
-            Move::E => true,
+            Move::C => {
+                self.board.rotate_piece(RotationCmd::C);
+            }
+            Move::W => {
+                self.board.rotate_piece(RotationCmd::W);
+            } 
+            Move::L => {
+                self.board.move_left();
+            } 
+            Move::R => {
+                self.board.move_right();
+            }
+            Move::D => {
+                gravity_decrease = self.game_config.board.gravity_decrease; 
+            }, 
+            Move::H => {
+                self.board.hard_down();
+                
+                self.randomizer.next();
+                let shape = self.randomizer.cur().clone(); 
+
+                self.board.lock_piece(Piece::new(shape, Point(INIT_X, INIT_Y)));
+                self.frame_count = 0; 
+                return; 
+            }
+            Move::E => ()
         }; 
 
         // Forcefully move down a row.
         self.frame_count += 1; 
-        if self.board.can_move_down() && self.frame_count > self.game_config.board.gravity {
+        if self.board.can_move_down() && self.frame_count >= self.game_config.board.gravity - gravity_decrease {
             self.board.move_down(); 
             self.frame_count = 0;
         }
-        else if !self.board.can_move_down() && self.frame_count > self.game_config.board.lock_delay {
+        else if !self.board.can_move_down() && self.frame_count >= self.game_config.board.lock_delay {
             self.randomizer.next(); 
             let shape = self.randomizer.cur().clone(); 
 
             // May terminate game if the piece goes over top row
-            self.board.lock_piece(Piece::new(shape, Point(4, 0)));
+            self.board.lock_piece(Piece::new(shape, Point(INIT_X, INIT_Y)));
             self.frame_count = 0;
         }
     }

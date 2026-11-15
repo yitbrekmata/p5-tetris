@@ -40,7 +40,7 @@ impl GameBoard {
     /// The newly initialized GameBoard with the specified configurations. 
     pub fn new(first_piece: Piece, width: usize, height: usize) -> Self {
         GameBoard {
-            game_matrix: vec![vec![0u8; width]; height],
+            game_matrix: vec![vec![0u8; width]; height + 2],
             current_piece: first_piece,
             is_over: false,
         }
@@ -83,7 +83,7 @@ impl GameBoard {
 
         // I think spec said before you clear the lines, double check to make sure the next piece won't be going over all ready
         for i in 0..NUM_CELLS {
-            if cells[i].1 < 0 { 
+            if cells[i].1 >= 20 { 
                 self.is_over = true;
                 return;
             }
@@ -121,10 +121,10 @@ impl GameBoard {
         true // valid placement
     }
     
-    /// A getter method that checks if the game is over. 
+    /// A getter method that checks if player has "topped out" and the game is over. 
     /// 
     /// Returns true if the game is over, false otherwise. 
-    pub fn is_terminated(&self) -> bool{
+    pub fn is_terminated(&mut self) -> bool{
         return self.is_over;
     }
 
@@ -225,11 +225,11 @@ impl GameBoard {
     /// Returns the serialized game board as a String. 
     pub fn serialize(&self) -> String {
         let mut out = String::new();
-        for row in 0..self.game_matrix.len() {
+        for row in (0..self.game_matrix.len()).rev() {
             for col in 0..self.game_matrix[0].len() {
-                out.push(if self.game_matrix[row][col] == 1 || self.current_piece.cells().contains(&(col as i32, row as i32)){ 'x' } else { 'o' });
+                out.push(if self.game_matrix[row][col] == 1 || self.current_piece.cells().contains(&(col as i32, row as i32)){ 'o' } else { '.' });
             }
-            out.push('\n');
+            out.push('\r'); out.push('\n');
         }
         out
     }

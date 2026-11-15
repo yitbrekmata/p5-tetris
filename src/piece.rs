@@ -79,7 +79,7 @@ impl Piece {
 
     // Moves piece down by specified amount of rows. 
     pub fn apply_gravity(&mut self, amount: i32){
-        self.origin.1 += amount // .1 is y; row 0 is the bottom, so "down" decreases y
+        self.origin.1 -= amount // .1 is y; row 0 is the bottom, so "down" decreases y
     }
 
     // Internal kick logic
