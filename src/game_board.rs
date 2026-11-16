@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 /// * `game_matrix` - The matrix representation of the game board. 
 /// * `current_piece` - The currently falling piece.
 /// * `is_over` - Flag indicating if game has ended (if there is a piece over the top row).
+#[derive(Clone)]
 pub struct GameBoard{
     pub game_matrix: Vec<Vec<u8>>, 
     pub current_piece: Piece,
@@ -250,6 +251,23 @@ impl GameBoard {
         }
         out
     }
+
+    // LOWER = BETTER
+    pub fn score(&self) -> i32 { // BASIC SCORE, just trys to avoid blocks up high, we give them a higher cost, and holes/gaps
+        let mut cost = 0;
+        for col in 0..10 {
+            let mut seen_block = false;
+            for row in (0..20).rev() { // top down
+                if self.game_matrix[row][col] == 1 {
+                    seen_block = true;
+                    cost += row as i32; // blocks up high cost more
+                } else if seen_block {
+                    cost += 50; // hole: empty cell with a block above it
+                }
+            }
+        }
+        return cost;
+}
 }
 
 
