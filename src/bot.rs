@@ -8,6 +8,7 @@ struct Node {
     board: GameBoard,      // locked cells after the placements so far
     depth: usize,          // how many pieces have been placed to get here
     move_sequence: Vec<Move>, // the keys/ctrl sequence we would press, to start to the path down to this node. Ev
+}
 
 pub enum TetrominoType {
     I, J, L, O, S, Z, T

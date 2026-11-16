@@ -4,6 +4,13 @@ use crate::game_engine::{Move, KickTable};
 use crate::piece::{RotationCmd, KickType, KickOffsets, KickOffset};
 use serde::{Deserialize, Serialize};
 
+
+
+// Tunable weights for cost function
+const HOLE_WEIGHT: usize = 5;
+const FLATNESS_WEIGHT: usize = 1;
+const HEIGHT_WEIGHT: usize = 2;
+
 /// Keeps track of the current 10x20 Tetris board state. 
 /// 
 /// Includes the currently falling piece, a matrix representation 
@@ -252,22 +259,69 @@ impl GameBoard {
         out
     }
 
-    // LOWER = BETTER
-    pub fn score(&self) -> i32 { // BASIC SCORE, just trys to avoid blocks up high, we give them a higher cost, and holes/gaps
-        let mut cost = 0;
-        for col in 0..10 {
+    /// LOWER = BETTER
+    /// Evaluates the current state of the board to a score value that is 
+    /// the boards rating on how 'bad' the position is.
+    /// 
+    /// Returns the score of the game board as an usize. 
+    /// Evaluates the current state of the board to a cost value that is
+    /// the board's rating on how 'bad' the position is.
+    /// lower is better; 0 is a perfect board.
+    ///
+    /// Returns the score of the game board as an usize.
+    pub fn cost(&self) -> usize {
+        let rows = self.game_matrix.len();
+        let cols = self.game_matrix[0].len();
+
+        // Height of each column (0 = empty column) and count of covered holes.
+        let mut heights = vec![0usize; cols];
+        let mut holes = 0;
+
+        for col in 0..cols { // Iterate through columns at highest level, easier to keep track of blocks that are above us
             let mut seen_block = false;
-            for row in (0..20).rev() { // top down
+            for row in 0..rows {
                 if self.game_matrix[row][col] == 1 {
-                    seen_block = true;
-                    cost += row as i32; // blocks up high cost more
+                    if !seen_block {
+                        heights[col] = rows - row; // How high did we see the block ( like what row in height )
+                        seen_block = true;
+                    }
                 } else if seen_block {
-                    cost += 50; // hole: empty cell with a block above it
+                    // Empty cell with a block somewhere above it.
+                    holes += 1; // Get the number of cells we got
                 }
             }
         }
-        return cost;
-}
+
+        let max_height = heights.iter().max().unwrap(); 
+        // Now we have the number of holes in our board and we know how high the highest block is
+
+        // Find the index of the deepest well.
+        // Recall, having one deep well isnt bad, because we can get an I piece that would slot in 
+        // to that deep well, actually helping us.
+        let mut index_of_deepest_well = 0; 
+        let mut min_height = &self.game_matrix.len(); // set to max possible height 
+        for (index, height) in heights.iter().enumerate() {
+            if  min_height > height {
+                min_height = height;
+                index_of_deepest_well = index;
+            }
+        }
+
+        // Cells needed to bring every other column up to the tallest one. Excluding the deepest well as we 
+        // can fill it with an I piece
+        let mut fill_needed = 0;
+        for (jndex, height) in heights.iter().enumerate() {
+            if max_height > height && jndex != index_of_deepest_well {
+                fill_needed += max_height - height;
+            }
+        }
+
+        let cost = fill_needed * FLATNESS_WEIGHT
+            + holes * HOLE_WEIGHT
+            + max_height * HEIGHT_WEIGHT;
+
+        cost
+    }
 }
 
 
