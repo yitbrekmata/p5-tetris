@@ -18,7 +18,7 @@ struct Node {
     move_sequence: Vec<Move>, // the keys/ctrl sequence we would press, to start to the path down to this node. Ev
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TetromiinoType {
+pub enum TetrominoType {
     I, J, L, O, S, Z, T
 }
 
@@ -250,3 +250,31 @@ pub struct TreeSearchBot {
 }
 
 // Need a translation method, between our own move types and pieces and the given codes types
+
+// TetrominoType converted to the name our piece table uses
+fn piece_name(tetris_piece: &TetrominoType) -> &'static str {
+    let to_return = match tetris_piece {
+        TetrominoType::I => "i",
+        TetrominoType::J => "j",
+        TetrominoType::L => "l",
+        TetrominoType::O => "o",
+        TetrominoType::S => "s",
+        TetrominoType::T => "t",
+        TetrominoType::Z => "z",
+    };
+    return to_return;
+}
+
+// convert an enum Move type (our representation) to a TetrisAction
+fn to_action(move_cmd: Move) -> TetrisAction {
+    let to_return = match move_cmd {
+        Move::C => TetrisAction::C,
+        Move::W => TetrisAction::W,
+        Move::L => TetrisAction::L,
+        Move::R => TetrisAction::R,
+        Move::D => TetrisAction::D,
+        Move::H => TetrisAction::H,
+        Move::E => TetrisAction::E,
+    };
+    return to_return;
+}
