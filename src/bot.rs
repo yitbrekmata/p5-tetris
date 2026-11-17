@@ -59,6 +59,7 @@ fn drop_and_lock(mut board: GameBoard, mut move_sequence: Vec<Move>, next_piece:
 /// return a list of {board, move_sequences}, where the list contains every possible combination of rotation and posistion
 /// Only does rotations, slide/move, and harddrops. We don't do the realyl fancy moves (i.e a t-spin)
 fn placements(board: &GameBoard, next_piece: &Piece, kicks: &KickTable) -> Vec<(GameBoard, Vec<Move>)> {
+    // Pop from work queue? 
     let mut results = Vec::new();
 
     let rotation_options = [
@@ -113,14 +114,32 @@ fn placements(board: &GameBoard, next_piece: &Piece, kicks: &KickTable) -> Vec<(
             }
         }
     }
+
+    if results.len() > depth{
+        // Compute score for each produced board 
+        // Stop thread 
+    }
+    else{
+        // Push everything we did to the work queue, loop back
+    }
+
+
     return results;
 }
 
 // search max_depth pieces ahead and returns the move_sequence to play 
 pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &KickTable, max_depth: usize, num_workers: usize) -> Option<Vec<Move>> {
+    
+    
     // a priotity queue preotected by a mutex, lock makes sure only one thread can acesss at once
     let work_queue: Mutex<VecDeque<Node>> = Mutex::new(VecDeque::new());
+    // Add root state to work queue
 
+    // Initialize threads to run `placements`
+
+    // Wait until all threads are done processing the queue (until depth is achieved)
+
+    // Return best scoring board
 
     // best : {score, move_Sequence} , lower score is better
     let best: Mutex<Option<(i32, Vec<Move>)>> = Mutex::new(None);
@@ -141,6 +160,7 @@ pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &
         move_sequence: vec![],
     });
 
+    
     // So far, find_best_sequence sets up the work queue, a counter for the number of boards being worked on
     // best; to keep track of the best board found so far
     // evaluation pipe with eval_sender and eval_receiver
