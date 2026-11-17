@@ -278,3 +278,24 @@ fn to_action(move_cmd: Move) -> TetrisAction {
     };
     return to_return;
 }
+
+impl TreeSearchBot {
+    // need some sort of method, that takes that gameboard struct they give us, and convert it into our representation
+    fn game_board_from_state(&self, state: &BoardState) -> GameBoard {
+        let cur_tetromino = self.tetrominoes[piece_name(&state.tetromino)].clone();
+        let origin_point = Point(state.tetromino_col as i32, state.tetromino_row as i32);
+        let mut piece = Piece::new(cur_tetromino, origin_point);
+        piece.current_rotation = state.tetromino_rotation as u8;
+
+        let mut cur_game_board = GameBoard::new(piece, 10, 20); // Default filled with zeros
+        for row in 0..20 {
+            for col in 0..10 {
+                if let CellState::Filled = state.board[row][col] {
+                    cur_game_board.game_matrix[row][col] = 1;
+                }
+            }
+        }
+        return cur_game_board
+
+    }
+}
