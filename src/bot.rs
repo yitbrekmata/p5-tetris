@@ -2,8 +2,7 @@ use crate::game_board::GameBoard;
 use crate::game_engine::{Move, KickTable};
 use crate::piece::{Piece, RotationCmd};
 use std::collections::VecDeque;
-use std::sync::{Mutex, mpsc};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex};
 use std::thread;
 
 /// A single Node to search in our tree, which has a board, and a depth, so we can record how deep to go
@@ -11,6 +10,7 @@ use std::thread;
 struct Node {
     board: GameBoard,      // locked cells after the placements so far
     depth: usize,          // how many pieces have been placed to get here
+    score: Option<i32>,
     move_sequence: Vec<Move>, // the keys/ctrl sequence we would press, to start to the path down to this node. Ev
 }
 pub enum TetrominoType {
@@ -58,7 +58,7 @@ fn drop_and_lock(mut board: GameBoard, mut move_sequence: Vec<Move>, next_piece:
 
 /// return a list of {board, move_sequences}, where the list contains every possible combination of rotation and posistion
 /// Only does rotations, slide/move, and harddrops. We don't do the realyl fancy moves (i.e a t-spin)
-fn placements(board: &GameBoard, next_piece: &Piece, kicks: &KickTable) -> Vec<(GameBoard, Vec<Move>)> {
+fn placements(node: &Node, next_piece: &Piece, kicks: &KickTable, max_depth: usize) -> Vec<Node> {
     // Pop from work queue? 
     let mut results = Vec::new();
 
@@ -71,7 +71,7 @@ fn placements(board: &GameBoard, next_piece: &Piece, kicks: &KickTable) -> Vec<(
 
     for rotation_keys in rotation_options { // go through every possible rotation potion
         // 1. rotate a copy of the board's piece
-        let mut rotated = board.clone(); // copy the board
+        let mut rotated = node.board.clone(); // copy the board
         let mut ok = true;
         for key in &rotation_keys {
             let cmd = match key { // have to convert moves to rotation command
@@ -115,21 +115,32 @@ fn placements(board: &GameBoard, next_piece: &Piece, kicks: &KickTable) -> Vec<(
         }
     }
 
-    if results.len() > depth{
-        // Compute score for each produced board 
-        // Stop thread 
-    }
-    else{
-        // Push everything we did to the work queue, loop back
-    }
+    let mut children = Vec::new(); // Vector of all the children nodes of root
+    for (board, keys) in results { // iterate through every board in results
+        let depth = node.depth + 1; // the depth is 1 plus node.depth
 
+        // first level/row of nodes just copies the root nodes, lower level nodes hsould just copy the parents keys
+        let move_sequence = 
+        if node.depth == 0 {
+            keys 
+        } else { 
+            node.move_sequence.clone() 
+        };
 
-    return results;
+        // only calc the score if the depth is what we want, no need to calculate it prematurely
+        let score = if depth == max_depth { 
+            Some(board.score()) 
+        } else { 
+            None 
+        };
+
+        children.push(Node { board, depth, move_sequence, score });
+    }
+    return children;
 }
 
 // search max_depth pieces ahead and returns the move_sequence to play 
 pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &KickTable, max_depth: usize, num_workers: usize) -> Option<Vec<Move>> {
-    
     
     // a priotity queue preotected by a mutex, lock makes sure only one thread can acesss at once
     let work_queue: Mutex<VecDeque<Node>> = Mutex::new(VecDeque::new());
@@ -144,12 +155,6 @@ pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &
     // best : {score, move_Sequence} , lower score is better
     let best: Mutex<Option<(i32, Vec<Move>)>> = Mutex::new(None);
 
-    // finished boards go here to get scored
-    // eval_sender is how we send a finished board, we can have several
-    // eval_reciever is how we recieve the finished boards, only 1, so a mutex aorund it
-    let (eval_sender, eval_reciever) = mpsc::channel::<Node>();
-    let eval_reciever = Mutex::new(eval_reciever); // a receiver can't be shared between threads, so wrap it
-
     // start the processes, by putting the first board into the queue
     let pending = Mutex::new(0usize); // boards waiting or being worked on
     *pending.lock().unwrap() += 1;   // count the root
@@ -157,20 +162,75 @@ pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &
     work_queue.lock().unwrap().push_back(Node {
         board: root.clone(),
         depth: 0,
+        score: None,
         move_sequence: vec![],
     });
-
     
     // So far, find_best_sequence sets up the work queue, a counter for the number of boards being worked on
     // best; to keep track of the best board found so far
-    // evaluation pipe with eval_sender and eval_receiver
     // put the starting board inqueue
-    // TODO HERE
-    // Start threads that build the tree from queue
-    // Start threads that score the boards and keep the best
-    // Make the bot use that answer to press keys.
+
+    // Start threads that build the tree from queue, and score the boards and keep the best
+    thread::scope(|s| { // How we borrow local vars, kinda like thread manager
+        for _ in 0..num_workers {
+            // give each thread a pointer to the shared resources
+            let work_queue = &work_queue;
+            let pending = &pending;
+            let best: &Mutex<Option<(i32, Vec<Move>)>> = &best;
+
+            s.spawn(move || { // where a thread is created
+                loop {
+                    // step1 - grab a node from the queue.
+                    let node = work_queue.lock().unwrap().pop_front();
+
+                    let node = match node {
+                        Some(n) => n,
+                        None => {
+                            // The queue is empty, and if nobody is working we're done so break
+                            if *pending.lock().unwrap() == 0 {
+                                break;
+                            }
+                            thread::yield_now(); // someone's still working, check again, i.e it is about to push its children so we will have work on the future
+                            continue;
+                        }
+                    };
+
+                    // s2. make its children
+                    let next_piece = &next_pieces_list[node.depth + 1];
+                    for child in placements(&node, next_piece, kicks, max_depth) {
+                        match child.score {
+                            // 3a. check if the depth is enough, if it is, lets look at the score and see if it is better than best
+                            Some(cur_score) => {
+                                let mut best = best.lock().unwrap();
+                                let is_better = match &*best {
+                                    None => true,                                      // nothing saved yet
+                                    Some((best_score, _)) => cur_score < *best_score, // lower = better
+                                };
+
+                                if is_better {
+                                    *best = Some((cur_score, child.move_sequence)); // unwrap the mutex and set best = cur score
+                                }
+                            }
+                            // not deep enough yet, push it back into the queue
+                            None => {
+                                *pending.lock().unwrap() += 1; // count  before adding it
+                                work_queue.lock().unwrap().push_back(child);
+                            }
+                        }
+                    }
+
+                    // we are done with this node now
+                    *pending.lock().unwrap() -= 1;
+                }
+            });
+        }
+    }); // WAIT TILL ALL THREADS ARE DONE
+
+    // return the keys/sequence of the best out of it's mutex, do need to check if it is NONE
+    match best.into_inner().unwrap() {
+        Some((_, move_sequence)) => Some(move_sequence),
+        None => None,
+    }
 }
     // TODO 
-    /// WORK THREADS: BUILD THE TREE
-    // EVAL THREAD, SCORE EACH NODE IN THE TREE
     // BOT SEARCH METHOD, i.e get_move()
