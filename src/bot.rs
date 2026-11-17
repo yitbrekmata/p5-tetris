@@ -122,8 +122,6 @@ pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &
     // a priotity queue preotected by a mutex, lock makes sure only one thread can acesss at once
     let work_queue: Mutex<VecDeque<Node>> = Mutex::new(VecDeque::new());
 
-    // workQueue size + pending Nodes
-    let pending = AtomicUsize::new(0);
 
     // best : {score, move_Sequence} , lower score is better
     let best: Mutex<Option<(i32, Vec<Move>)>> = Mutex::new(None);
@@ -137,10 +135,23 @@ pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &
     // start the processes, by putting the first board into the queue
     let pending = Mutex::new(0usize); // boards waiting or being worked on
     *pending.lock().unwrap() += 1;   // count the root
-    
+
     work_queue.lock().unwrap().push_back(Node {
         board: root.clone(),
         depth: 0,
         move_sequence: vec![],
     });
+
+    // So far, find_best_sequence sets up the work queue, a counter for the number of boards being worked on
+    // best; to keep track of the best board found so far
+    // evaluation pipe with eval_sender and eval_receiver
+    // put the starting board inqueue
+    // TODO HERE
+    // Start threads that build the tree from queue
+    // Start threads that score the boards and keep the best
+    // Make the bot use that answer to press keys.
 }
+    // TODO 
+    /// WORK THREADS: BUILD THE TREE
+    // EVAL THREAD, SCORE EACH NODE IN THE TREE
+    // BOT SEARCH METHOD, i.e get_move()
