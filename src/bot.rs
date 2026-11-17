@@ -1,6 +1,10 @@
 use crate::game_board::GameBoard;
 use crate::game_engine::{Move, KickTable};
 use crate::piece::{Piece, RotationCmd};
+use std::collections::VecDeque;
+use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 /// A single Node to search in our tree, which has a board, and a depth, so we can record how deep to go
 #[derive(Clone)]
@@ -8,7 +12,7 @@ struct Node {
     board: GameBoard,      // locked cells after the placements so far
     depth: usize,          // how many pieces have been placed to get here
     move_sequence: Vec<Move>, // the keys/ctrl sequence we would press, to start to the path down to this node. Ev
-
+}
 pub enum TetrominoType {
     I, J, L, O, S, Z, T
 }
@@ -110,4 +114,33 @@ fn placements(board: &GameBoard, next_piece: &Piece, kicks: &KickTable) -> Vec<(
         }
     }
     return results;
+}
+
+// search max_depth pieces ahead and returns the move_sequence to play 
+// upcoming[0] = current piece, upcoming[1] = next piece, ... (needs max_depth + 1 entries)
+pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &KickTable, max_depth: usize, num_workers: usize) -> Option<Vec<Move>> {
+    // a priotity queue preotected by a mutex, lock makes sure only one thread can acesss at once
+    let work_queue: Mutex<VecDeque<Node>> = Mutex::new(VecDeque::new());
+
+    // workQueue size + pending Nodes
+    let pending = AtomicUsize::new(0);
+
+    // best : {score, move_Sequence} , lower score is better
+    let best: Mutex<Option<(i32, Vec<Move>)>> = Mutex::new(None);
+
+    // finished boards go here to get scored
+    // eval_sender is how we send a finished board, we can have several
+    // eval_reciever is how we recieve the finished boards, only 1, so a mutex aorund it
+    let (eval_sender, eval_reciever) = mpsc::channel::<Node>();
+    let eval_reciever = Mutex::new(eval_reciever); // a receiver can't be shared between threads, so wrap it
+
+    // start the processes, by putting the first board into the queue
+    let pending = Mutex::new(0usize); // boards waiting or being worked on
+    *pending.lock().unwrap() += 1;   // count the root
+    
+    work_queue.lock().unwrap().push_back(Node {
+        board: root.clone(),
+        depth: 0,
+        move_sequence: vec![],
+    });
 }
