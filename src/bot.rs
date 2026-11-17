@@ -117,7 +117,6 @@ fn placements(board: &GameBoard, next_piece: &Piece, kicks: &KickTable) -> Vec<(
 }
 
 // search max_depth pieces ahead and returns the move_sequence to play 
-// upcoming[0] = current piece, upcoming[1] = next piece, ... (needs max_depth + 1 entries)
 pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &KickTable, max_depth: usize, num_workers: usize) -> Option<Vec<Move>> {
     // a priotity queue preotected by a mutex, lock makes sure only one thread can acesss at once
     let work_queue: Mutex<VecDeque<Node>> = Mutex::new(VecDeque::new());
