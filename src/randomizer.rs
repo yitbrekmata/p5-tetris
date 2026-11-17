@@ -4,6 +4,7 @@ use rand_xoshiro::Xoshiro128PlusPlus;
 
 type RngAlgorithm = Xoshiro128PlusPlus; // Add a dependency for this
 
+#[derive(Clone)]
 pub struct BagRandomizer<T> {
     pub bag: Vec<T>,
     pub idx: usize,

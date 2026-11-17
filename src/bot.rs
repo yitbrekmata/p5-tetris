@@ -4,6 +4,10 @@ use crate::piece::{Piece, RotationCmd};
 use std::collections::VecDeque;
 use std::sync::{Mutex};
 use std::thread;
+use crate::parser::{fetch_board_config, fetch_tetrominoes, fetch_wall_kicks};
+use crate::piece::{Tetromino, Point};
+use crate::randomizer::BagRandomizer;
+use crate::game_engine::{TetrominoTable, GameConfig, GameEngine};
 
 /// A single Node to search in our tree, which has a board, and a depth, so we can record how deep to go
 #[derive(Clone)]
@@ -13,10 +17,12 @@ struct Node {
     score: Option<i32>,
     move_sequence: Vec<Move>, // the keys/ctrl sequence we would press, to start to the path down to this node. Ev
 }
-pub enum TetrominoType {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TetromiinoType {
     I, J, L, O, S, Z, T
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TetrisAction {
     C, W, L, R, D, H, E
 }
@@ -129,7 +135,7 @@ fn placements(node: &Node, next_piece: &Piece, kicks: &KickTable, max_depth: usi
 
         // only calc the score if the depth is what we want, no need to calculate it prematurely
         let score = if depth == max_depth { 
-            Some(board.score()) 
+            Some(node.board.cost()) 
         } else { 
             None 
         };
@@ -232,5 +238,15 @@ pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &
         None => None,
     }
 }
-    // TODO 
-    // BOT SEARCH METHOD, i.e get_move()
+
+const SEARCH_DEPTH: usize = 2; // how many moves ahead to look
+const NUM_WORKERS: usize = 4;  // number of threads
+
+pub struct TreeSearchBot {
+    tetrominoes: TetrominoTable,  // need a copy of tetromino table and kicktable
+    kicks: KickTable,                     
+    randomizer: BagRandomizer<Tetromino>, // need to have our own copy of the bag to know the upcoming pieces
+    planned_keys: VecDeque<Move>,         // keys to press for curpiece
+}
+
+// Need a translation method, between our own move types and pieces and the given codes types

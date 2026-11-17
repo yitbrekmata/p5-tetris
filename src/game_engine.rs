@@ -102,7 +102,7 @@ impl GameEngine  {
     }
 
     // Returns the a vector of Tetrominoes which is the bag we shuffle through in our game engine
-    fn make_bag(game_config: &GameConfig) -> Vec<Tetromino> {
+    pub fn make_bag(game_config: &GameConfig) -> Vec<Tetromino> {
         let mut bag = Vec::new(); 
         
         bag.push(game_config.tetrominoes["i"].clone()); 

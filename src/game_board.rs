@@ -268,8 +268,8 @@ impl GameBoard {
     /// the board's rating on how 'bad' the position is.
     /// lower is better; 0 is a perfect board.
     ///
-    /// Returns the score of the game board as an usize.
-    pub fn cost(&self) -> usize {
+    /// Returns the score of the game board as an i32.
+    pub fn cost(&self) -> i32 {
         let rows = self.game_matrix.len();
         let cols = self.game_matrix[0].len();
 
@@ -320,7 +320,7 @@ impl GameBoard {
             + holes * HOLE_WEIGHT
             + max_height * HEIGHT_WEIGHT;
 
-        cost
+        cost as i32
     }
 }
 
