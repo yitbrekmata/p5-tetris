@@ -48,7 +48,7 @@ impl GameBoard {
     /// The newly initialized GameBoard with the specified configurations. 
     pub fn new(first_piece: Piece, width: usize, height: usize) -> Self {
         GameBoard {
-            game_matrix: vec![vec![0u8; width]; height + 2],
+            game_matrix: vec![vec![0u8; width]; height + 2], //10x22
             current_piece: first_piece,
             is_over: false,
         }
@@ -260,15 +260,15 @@ impl GameBoard {
     }
 
     /// LOWER = BETTER
-    /// Evaluates the current state of the board to a score value that is 
+    /// Evaluates the current state of the board to a cost value that is 
     /// the boards rating on how 'bad' the position is.
     /// 
-    /// Returns the score of the game board as an usize. 
+    /// Returns the cost of the game board as an usize. 
     /// Evaluates the current state of the board to a cost value that is
     /// the board's rating on how 'bad' the position is.
     /// lower is better; 0 is a perfect board.
     ///
-    /// Returns the score of the game board as an i32.
+    /// Returns the cost of the game board as an i32.
     pub fn cost(&self) -> i32 {
         let rows = self.game_matrix.len();
         let cols = self.game_matrix[0].len();
@@ -279,10 +279,10 @@ impl GameBoard {
 
         for col in 0..cols { // Iterate through columns at highest level, easier to keep track of blocks that are above us
             let mut seen_block = false;
-            for row in 0..rows {
+            for row in (0..rows).rev() {
                 if self.game_matrix[row][col] == 1 {
                     if !seen_block {
-                        heights[col] = rows - row; // How high did we see the block ( like what row in height )
+                        heights[col] = row + 1; // How high did we see the block ( like what row in height )
                         seen_block = true;
                     }
                 } else if seen_block {

@@ -176,7 +176,13 @@ impl GameEngine  {
         }
     }
 
-    /// Returns the serialization of the current board state. 
+    /// Read-only access to the underlying game board (used by bot tests to
+    /// build a `BoardState` and to check whether the game is over).
+    pub fn board(&self) -> &GameBoard {
+        &self.board
+    }
+
+    /// Returns the serialization of the current board state.
     pub fn board_state(&self) -> String{
         self.board.serialize()
     }
