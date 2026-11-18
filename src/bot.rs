@@ -299,4 +299,68 @@ impl TreeSearchBot {
 
     }
     // need a method that lets us call the game_board_from_state, run find_best_seq, return the erm key. Check if our board is still up to date
+
+    /// Runs the search and saves the winning keys into planned_keys
+    fn plan_upcoming_moves(&mut self, state: &BoardState) {
+        let board = self.game_board_from_state(state);
+
+        // is our bag copy still matching the real game?
+        let is_upto_date = *self.randomizer.cur() == self.tetrominoes[piece_name(&state.tetromino)];
+
+        // buildthe next_pieces_list: [current, next, next-next, ...]
+        let mut next_pieces_list = vec![board.current_piece.clone()];
+        let mut peek = self.randomizer.clone(); // clone so peeking doesn't move the real one
+        for _ in 0..SEARCH_DEPTH {
+            peek.next();
+            // Push the next piece ot the list at the spawnpoint
+            next_pieces_list.push(Piece::new(peek.cur().clone(), Point(4, 20))); 
+        }
+
+        // out of date = our guesses about upcoming pieces are wrong, so only look 1 deep
+        let depth = if is_upto_date { SEARCH_DEPTH } else { 1 };
+
+        match find_best_sequence(&board, &next_pieces_list, &self.kicks, depth, NUM_WORKERS) {
+            Some(keys) => self.planned_keys = keys.into_iter().collect(),
+            None => self.planned_keys = VecDeque::from([Move::H]), // everything was invalid, everything hit the top, so just drop it cannot do anything else
+        }
+    }
+}
+
+impl SinglePlayerBot for TreeSearchBot {
+    fn new() -> Self {
+        let game_config = GameConfig::new(fetch_board_config(), fetch_tetrominoes(), fetch_wall_kicks());
+
+        // same bag as the game, built by the game's own function
+        let bag = GameEngine::make_bag(&game_config);
+        let randomizer = BagRandomizer::from_parts(bag.into_iter(), game_config.board.random_seed);
+
+        TreeSearchBot { // Build the bot, based on the game_config 
+            tetrominoes: game_config.tetrominoes,
+            kicks: game_config.wall_kicks,
+            randomizer,
+            planned_keys: VecDeque::new(),
+        }
+    }
+
+    // Runs every frame
+    // If there are no keys/moves left a new piece showed up so redo the search, fillup planned_keys
+    // Take the key of the front of planned_keys, that is our cur move
+    // if empty somehow use H
+    // If the key is H, then also increment the randomizer bag, as we need the next piece.
+    // return as the spec defiend tetrisAction
+
+    fn get_move(&mut self, board_state: &BoardState) -> TetrisAction {
+        // if we're out of keys -> a new piece just spawned, so search for a move_seq
+        if self.planned_keys.is_empty() {
+            self.plan_upcoming_moves(board_state);
+        }
+
+        // press the next key in  plan_upcoming_moves
+        let key = self.planned_keys.pop_front().unwrap_or(Move::H);
+
+        if let Move::H = key { // need to go to the next piece if it was H, as H locks our piece
+            self.randomizer.next();
+        }
+        return to_action(key);
+    }
 }
