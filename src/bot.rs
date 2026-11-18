@@ -4,10 +4,9 @@ use crate::piece::{Piece, RotationCmd};
 use std::collections::VecDeque;
 use std::sync::{Mutex};
 use std::thread;
-use crate::parser::{fetch_board_config, fetch_tetrominoes, fetch_wall_kicks};
-use crate::piece::{Tetromino, Point};
-use crate::randomizer::BagRandomizer;
-use crate::game_engine::{TetrominoTable, GameConfig, GameEngine};
+use crate::piece::Point;
+use std::path::Path;
+use crate::game_engine::GameEngine;
 
 /// A single Node to search in our tree, which has a board, and a depth, so we can record how deep to go
 #[derive(Clone)]
@@ -48,28 +47,18 @@ pub struct BoardState {
 // to pass their autograder. Added that bit in tests/bot_test.rs. 
 
 
-// pub trait SinglePlayerBot {
-//     /// Create a new bot given the path to the resources dir.
-//     fn new(config: &Path) -> Self;
-
-//     /// Gets an action to perform based on the board state. This should be called
-//     /// every frame.
-//     fn get_move(&self) -> TetrisAction;
-
-//     /// Updates the current bot state assuming the player plays a given action.
-//     /// If the bot is playing, this will likely be the result of
-//     /// `bot.get_move()`.
-//     fn update_with(&mut self, action: TetrisAction);
-// }
-
-
 pub trait SinglePlayerBot {
-    /// Create a new bot.
-    fn new() -> Self;
+    /// Create a new bot given the path to the resources dir.
+    fn new(config: &Path) -> Self;
 
     /// Gets an action to perform based on the board state. This should be called
     /// every frame.
-    fn get_move(&mut self, board_state: &BoardState) -> TetrisAction;
+    fn get_move(&self) -> TetrisAction;
+
+    /// Updates the current bot state assuming the player plays a given action.
+    /// If the bot is playing, this will likely be the result of
+    /// `bot.get_move()`.
+    fn update_with(&mut self, action: TetrisAction);
 }
 
 /// Hard drops the piece, locks it, and returns the new board, also returns the keys/move sequence to get there
@@ -158,7 +147,7 @@ fn placements(node: &Node, next_piece: &Piece, kicks: &KickTable, max_depth: usi
 
         // only calc the score if the depth is what we want, no need to calculate it prematurely
         let score = if depth == max_depth { 
-            Some(node.board.cost()) 
+            Some(board.cost()) 
         } else { 
             None 
         };
@@ -266,13 +255,27 @@ const SEARCH_DEPTH: usize = 2; // how many moves ahead to look
 const NUM_WORKERS: usize = 4;  // number of threads
 
 pub struct TreeSearchBot {
-    tetrominoes: TetrominoTable,  // need a copy of tetromino table and kicktable
-    kicks: KickTable,                     
-    randomizer: BagRandomizer<Tetromino>, // need to have our own copy of the bag to know the upcoming pieces
-    planned_keys: VecDeque<Move>,         // keys to press for curpiece
+    engine: GameEngine, // bot's own copy of the game, now includes board, randimbag, kicktable
+    planned_keys: VecDeque<Move>, // keys to press for curpiece
 }
 
 // Need a translation method, between our own move types and pieces and the given codes types
+
+
+// convert a TetrisAction THEIR TYPE to our own representation; Move type
+fn to_move(action: TetrisAction) -> Move {
+    let to_return = match action {
+        TetrisAction::C => Move::C,
+        TetrisAction::W => Move::W,
+        TetrisAction::L => Move::L,
+        TetrisAction::R => Move::R,
+        TetrisAction::D => Move::D,
+        TetrisAction::H => Move::H,
+        TetrisAction::E => Move::E,
+    };
+    return to_return;
+}
+
 
 // TetrominoType converted to the name our piece table uses
 fn piece_name(tetris_piece: &TetrominoType) -> &'static str {
@@ -304,35 +307,35 @@ fn to_action(move_cmd: Move) -> TetrisAction {
 
 impl TreeSearchBot {
     // need some sort of method, that takes that gameboard struct they give us, and convert it into our representation
-    fn game_board_from_state(&self, state: &BoardState) -> GameBoard {
-        let cur_tetromino = self.tetrominoes[piece_name(&state.tetromino)].clone();
-        let origin_point = Point(state.tetromino_col as i32, state.tetromino_row as i32);
-        let mut piece = Piece::new(cur_tetromino, origin_point);
-        piece.current_rotation = state.tetromino_rotation as u8;
+    // fn game_board_from_state(&self, state: &BoardState) -> GameBoard {
+    //     let cur_tetromino = self.tetrominoes[piece_name(&state.tetromino)].clone();
+    //     let origin_point = Point(state.tetromino_col as i32, state.tetromino_row as i32);
+    //     let mut piece = Piece::new(cur_tetromino, origin_point);
+    //     piece.current_rotation = state.tetromino_rotation as u8;
 
-        let mut cur_game_board = GameBoard::new(piece, 10, 20); // Default filled with zeros
-        for row in 0..20 {
-            for col in 0..10 {
-                if let CellState::Filled = state.board[row][col] {
-                    cur_game_board.game_matrix[row][col] = 1;
-                }
-            }
-        }
-        return cur_game_board
+    //     let mut cur_game_board = GameBoard::new(piece, 10, 20); // Default filled with zeros
+    //     for row in 0..20 {
+    //         for col in 0..10 {
+    //             if let CellState::Filled = state.board[row][col] {
+    //                 cur_game_board.game_matrix[row][col] = 1;
+    //             }
+    //         }
+    //     }
+    //     return cur_game_board
 
-    }
+    // }
     // need a method that lets us call the game_board_from_state, run find_best_seq, return the erm key. Check if our board is still up to date
 
     /// Runs the search and saves the winning keys into planned_keys
-    fn plan_upcoming_moves(&mut self, state: &BoardState) {
-        let board = self.game_board_from_state(state);
+    fn plan_upcoming_moves(&mut self) {
+        let board = &self.engine.board;
 
         // is our bag copy still matching the real game?
-        let is_upto_date = *self.randomizer.cur() == self.tetrominoes[piece_name(&state.tetromino)];
+        // DELETE: let is_upto_date = *self.randomizer.cur() == self.tetrominoes[piece_name(&state.tetromino)];
 
         // buildthe next_pieces_list: [current, next, next-next, ...]
         let mut next_pieces_list = vec![board.current_piece.clone()];
-        let mut peek = self.randomizer.clone(); // clone so peeking doesn't move the real one
+        let mut peek = self.engine.randomizer.clone(); // clone so peeking doesn't move the real one
         for _ in 0..SEARCH_DEPTH {
             peek.next();
             // Push the next piece ot the list at the spawnpoint
@@ -340,9 +343,9 @@ impl TreeSearchBot {
         }
 
         // out of date = our guesses about upcoming pieces are wrong, so only look 1 deep
-        let depth = if is_upto_date { SEARCH_DEPTH } else { 1 };
+        // DELETE; let depth = if is_upto_date { SEARCH_DEPTH } else { 1 };
 
-        match find_best_sequence(&board, &next_pieces_list, &self.kicks, depth, NUM_WORKERS) {
+        match find_best_sequence(board, &next_pieces_list, &self.engine.game_config.wall_kicks, SEARCH_DEPTH, NUM_WORKERS) {
             Some(keys) => self.planned_keys = keys.into_iter().collect(),
             None => self.planned_keys = VecDeque::from([Move::H]), // everything was invalid, everything hit the top, so just drop it cannot do anything else
         }
@@ -350,19 +353,12 @@ impl TreeSearchBot {
 }
 
 impl SinglePlayerBot for TreeSearchBot {
-    fn new() -> Self {
-        let game_config = GameConfig::new(fetch_board_config(), fetch_tetrominoes(), fetch_wall_kicks());
+    fn new(config: &Path) -> Self {
+        let engine = GameEngine::new(config.to_str().unwrap());
+        let mut bot_toReturn = TreeSearchBot { engine, planned_keys: VecDeque::new() };
+        bot_toReturn.plan_upcoming_moves();
 
-        // same bag as the game, built by the game's own function
-        let bag = GameEngine::make_bag(&game_config);
-        let randomizer = BagRandomizer::from_parts(bag.into_iter(), game_config.board.random_seed);
-
-        TreeSearchBot { // Build the bot, based on the game_config 
-            tetrominoes: game_config.tetrominoes,
-            kicks: game_config.wall_kicks,
-            randomizer,
-            planned_keys: VecDeque::new(),
-        }
+        return bot_toReturn;
     }
 
     // Runs every frame
@@ -372,18 +368,27 @@ impl SinglePlayerBot for TreeSearchBot {
     // If the key is H, then also increment the randomizer bag, as we need the next piece.
     // return as the spec defiend tetrisAction
 
-    fn get_move(&mut self, board_state: &BoardState) -> TetrisAction {
-        // if we're out of keys -> a new piece just spawned, so search for a move_seq
-        if self.planned_keys.is_empty() {
-            self.plan_upcoming_moves(board_state);
+    fn get_move(&self) -> TetrisAction {
+        match self.planned_keys.front() {
+            Some(key) => to_action(*key),
+            None => TetrisAction::H,
         }
-
-        // press the next key in  plan_upcoming_moves
-        let key = self.planned_keys.pop_front().unwrap_or(Move::H);
-
-        if let Move::H = key { // need to go to the next piece if it was H, as H locks our piece
-            self.randomizer.next();
-        }
-        return to_action(key);
     }
+
+    fn update_with(&mut self, action: TetrisAction) {
+        self.engine.advance_frame(to_move(action)); // play it on our copy of the game
+
+        // planned key? cross it off, otherwise delete the plan and make a new one bellow
+        if self.planned_keys.front().map(|k| to_action(*k)) == Some(action) {
+            self.planned_keys.pop_front();
+        } else {
+            self.planned_keys.clear();
+        }
+
+        // make a new plan, since a new piece showed up
+        if self.planned_keys.is_empty() && !self.engine.board.is_over {
+            self.plan_upcoming_moves();
+        }
+    }
+    
 }

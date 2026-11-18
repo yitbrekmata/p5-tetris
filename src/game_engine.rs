@@ -73,9 +73,9 @@ pub enum Move {
 /// * `parser` - An file input parser to read commands and config settings
 /// * `frame_count` - The number of frames since the currently falling piece has been updated. 
 pub struct GameEngine {
-    board: GameBoard, 
-    randomizer: BagRandomizer<Tetromino>, 
-    game_config: GameConfig, 
+    pub board: GameBoard, 
+    pub randomizer: BagRandomizer<Tetromino>, 
+    pub game_config: GameConfig, 
     frame_count: u8
 }
 
