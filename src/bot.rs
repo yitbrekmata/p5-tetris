@@ -40,6 +40,29 @@ pub struct BoardState {
     pub board: [[CellState; 10]; 20],
 }
 
+
+
+// SHEHROZE: You need to implement this as it is. Please update! 
+// I think we can start the bot with an empty board and as it makes moves it just updates
+// its own internal board state? Not sure how they want it implemented but I think we need it 
+// to pass their autograder. Added that bit in tests/bot_test.rs. 
+
+
+// pub trait SinglePlayerBot {
+//     /// Create a new bot given the path to the resources dir.
+//     fn new(config: &Path) -> Self;
+
+//     /// Gets an action to perform based on the board state. This should be called
+//     /// every frame.
+//     fn get_move(&self) -> TetrisAction;
+
+//     /// Updates the current bot state assuming the player plays a given action.
+//     /// If the bot is playing, this will likely be the result of
+//     /// `bot.get_move()`.
+//     fn update_with(&mut self, action: TetrisAction);
+// }
+
+
 pub trait SinglePlayerBot {
     /// Create a new bot.
     fn new() -> Self;

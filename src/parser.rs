@@ -7,7 +7,6 @@ use crate::game_engine::{Move, BoardConfig, TetrominoTable, KickTable};
 
 fn read(file: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join(file);
-    println!("{:?}", path);
     fs::read_to_string(&path).expect("couldn't read file")
 }
 
