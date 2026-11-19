@@ -1,5 +1,5 @@
 // import piece from here
-use crate::piece::{Piece, NUM_CELLS};
+use crate::piece::{Piece, Offset, NUM_CELLS};
 use crate::game_engine::{Move, KickTable};
 use crate::piece::{RotationCmd, KickType, KickOffsets, KickOffset};
 use serde::{Deserialize, Serialize};
@@ -297,18 +297,28 @@ impl GameBoard {
         rotated_piece.rotate(rotation.clone()); 
 
         let rotations_to_kicks = &kick_table[&rotated_piece.tetromino.wall_kick];
-        let kicks = match rotated_piece.current_rotation{
+        
+        let start_kicks = match self.current_piece.current_rotation{
             0 => &rotations_to_kicks.o, 
             1 => &rotations_to_kicks.r, 
             2 => &rotations_to_kicks.t, 
             3 => &rotations_to_kicks.l, 
             _ => &vec![]
         };
+
+        let end = match rotated_piece.current_rotation{
+            0 => &rotations_to_kicks.o, 
+            1 => &rotations_to_kicks.r, 
+            2 => &rotations_to_kicks.t, 
+            3 => &rotations_to_kicks.l, 
+            _ => &vec![]
+        };
+
+        let kicks = start_kicks.iter().zip(end.iter()).map(|(st, end)| Offset(st.0 - end.0, st.1 - end.1));
         
         for kick in kicks{
             let mut potential_piece=  rotated_piece.clone();
             potential_piece.apply_kick(kick.clone());
-
             if self.is_valid_move(&potential_piece){
                 self.current_piece.rotate(rotation); 
                 self.current_piece.apply_kick(kick.clone()); 
