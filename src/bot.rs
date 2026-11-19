@@ -6,7 +6,7 @@ use std::sync::{Mutex};
 use std::thread;
 use crate::piece::Point;
 use std::path::Path;
-use crate::game_engine::GameEngine;
+use crate::game_engine::{GameEngine, advance_multiplayer_frame};
 
 /// A single Node to search in our tree, which has a board, and a depth, so we can record how deep to go
 #[derive(Clone)]
@@ -59,6 +59,20 @@ pub trait SinglePlayerBot {
     /// If the bot is playing, this will likely be the result of
     /// `bot.get_move()`.
     fn update_with(&mut self, action: TetrisAction);
+}
+
+pub trait MultiPlayerBot {
+    /// Create a new bot given the path to the resources dir.
+    fn new(config: &Path) -> Self;
+
+    /// Gets an action to perform based on the board state. This should be called
+    /// every frame.
+    fn get_move(&self) -> TetrisAction;
+
+    /// Updates the current bot state assuming the player plays a given action.
+    /// `p_actions[i]` is the action taken by player `i`. This should be called
+    /// every frame.
+    fn update_with(&mut self, p_actions: &[TetrisAction]);
 }
 
 /// Hard drops the piece, locks it, and returns the new board, also returns the keys/move sequence to get there
@@ -259,6 +273,12 @@ pub struct TreeSearchBot {
     planned_keys: VecDeque<Move>, // keys to press for curpiece
 }
 
+pub struct MultiTreeSearchBot {
+    engines: Vec<GameEngine>,     // one copy of the game per player
+    frame: usize,                 // used as the garbage block id
+    planned_keys: VecDeque<Move>,
+}
+
 // Need a translation method, between our own move types and pieces and the given codes types
 
 
@@ -328,29 +348,90 @@ impl TreeSearchBot {
 
     /// Runs the search and saves the winning keys into planned_keys
     fn plan_upcoming_moves(&mut self) {
-        let board = &self.engine.board;
+        self.planned_keys = plan_for(&self.engine);
+    }
+}
 
-        // is our bag copy still matching the real game?
-        // DELETE: let is_upto_date = *self.randomizer.cur() == self.tetrominoes[piece_name(&state.tetromino)];
+/// Runs the tree search on `engine`'s current board and returns the keys to press
+/// for the current piece. Shared by the single-player and multiplayer bots.
+fn plan_for(engine: &GameEngine) -> VecDeque<Move> {
+    let board = &engine.board;
 
-        // buildthe next_pieces_list: [current, next, next-next, ...]
-        let mut next_pieces_list = vec![board.current_piece.clone()];
-        let mut peek = self.engine.randomizer.clone(); // clone so peeking doesn't move the real one
-        for _ in 0..SEARCH_DEPTH {
-            peek.next();
-            // Push the next piece ot the list at the spawnpoint
-            next_pieces_list.push(Piece::new(peek.cur().clone(), Point(4, 20))); 
+    // buildthe next_pieces_list: [current, next, next-next, ...]
+    let mut next_pieces_list = vec![board.current_piece.clone()];
+    let mut peek = engine.randomizer.clone(); // clone so peeking doesn't move the real one
+    for _ in 0..SEARCH_DEPTH {
+        peek.next();
+        // Push the next piece ot the list at the spawnpoint
+        next_pieces_list.push(Piece::new(peek.cur().clone(), Point(4, 20)));
+    }
+
+    match find_best_sequence(board, &next_pieces_list, &engine.game_config.wall_kicks, SEARCH_DEPTH, NUM_WORKERS) {
+        Some(keys) => keys.into_iter().collect(),
+        None => VecDeque::from([Move::H]), // everything was invalid, everything hit the top, so just drop it cannot do anything else
+    }
+}
+
+// IDEA:
+// Good bot uses tree search
+// bad bot does random move
+
+impl MultiPlayerBot for MultiTreeSearchBot {
+    // The bot keeps its OWN copy of the whole 2-player game (both boards + garbage queues).
+    // It never sees the real boards, only everyone's actions, so it replays them through
+    // the same advance_multiplayer_frame the CLI uses to know what its board looks like.
+    //
+    // Convention: the bot is always player 0 (index 0 in p_actions). The harness passes
+    // [my_action, opponent_action], swapping the order for the player-2 bot.
+    fn new(config: &Path) -> Self {
+        let config = config.to_str().unwrap();
+        let engines = vec![GameEngine::new(config), GameEngine::new(config)];
+
+        let planned_keys: VecDeque<Move> = plan_for(&engines[0]); // plan the first piece right away
+        MultiTreeSearchBot { engines, frame: 0, planned_keys }
+    }
+
+    // Runs every frame
+    // If there are no keys/moves left a new piece showed up so redo the search, fillup planned_keys
+    // Take the key of the front of planned_keys, that is our cur move
+    // if empty somehow use H
+    // If the key is H, then also increment the randomizer bag, as we need the next piece.
+    // return as the spec defiend tetrisAction
+
+    // Same as with single player bot
+    fn get_move(&self) -> TetrisAction {
+        match self.planned_keys.front() {
+            Some(key) => to_action(*key),
+            None => TetrisAction::H,
+        }
+    }
+
+    fn update_with(&mut self, p_actions: &[TetrisAction]) { // refers to engine
+        // ACTIONS to MOVES (Some = every player advances this frame)
+        let moves: Vec<Option<Move>> = p_actions.iter()
+                             .map(|&action| Some(to_move(action)))
+                             .collect();
+
+        // play the frame for BOTH players on our copy of the game, garbage included
+        advance_multiplayer_frame(&mut self.engines, &moves, self.frame);
+        self.frame += 1;
+
+        // planned key? cross it off, otherwise delete the plan and make a new one bellow
+        let my_action = p_actions[0];
+        if self.planned_keys.front().map(|k| to_action(*k)) == Some(my_action) {
+            self.planned_keys.pop_front();
+        } else {
+            self.planned_keys.clear();
         }
 
-        // out of date = our guesses about upcoming pieces are wrong, so only look 1 deep
-        // DELETE; let depth = if is_upto_date { SEARCH_DEPTH } else { 1 };
-
-        match find_best_sequence(board, &next_pieces_list, &self.engine.game_config.wall_kicks, SEARCH_DEPTH, NUM_WORKERS) {
-            Some(keys) => self.planned_keys = keys.into_iter().collect(),
-            None => self.planned_keys = VecDeque::from([Move::H]), // everything was invalid, everything hit the top, so just drop it cannot do anything else
+        // make a new plan, since a new piece showed up. Garbage only lands when a piece
+        // locks, which is exactly when we replan, so the new plan sees any new garbage.
+        if self.planned_keys.is_empty() && !self.engines[0].board.is_over {
+            self.planned_keys = plan_for(&self.engines[0]);
         }
     }
 }
+
 
 impl SinglePlayerBot for TreeSearchBot {
     fn new(config: &Path) -> Self {

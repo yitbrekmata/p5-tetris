@@ -2,7 +2,7 @@ use rand::seq::SliceRandom;      // gives Vec the .shuffle() method
 use rand::SeedableRng;           // gives from_seed() and the Seed type
 use rand_xoshiro::Xoshiro128PlusPlus;
 
-type RngAlgorithm = Xoshiro128PlusPlus; // Add a dependency for this
+pub type RngAlgorithm = Xoshiro128PlusPlus; // Add a dependency for this
 
 #[derive(Clone)]
 pub struct BagRandomizer<T> {

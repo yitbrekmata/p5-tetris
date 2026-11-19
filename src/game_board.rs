@@ -3,6 +3,12 @@ use crate::piece::{Piece, NUM_CELLS};
 use crate::game_engine::{Move, KickTable};
 use crate::piece::{RotationCmd, KickType, KickOffsets, KickOffset};
 use serde::{Deserialize, Serialize};
+use crate::randomizer::RngAlgorithm;
+
+//All similar imports as randomizer
+use rand::seq::SliceRandom;      // gives Vec the .shuffle() method
+use rand::{Rng, SeedableRng};           // gives from_seed() and the Seed type
+use rand_xoshiro::Xoshiro128PlusPlus;
 
 
 
@@ -10,6 +16,9 @@ use serde::{Deserialize, Serialize};
 const HOLE_WEIGHT: usize = 5;
 const FLATNESS_WEIGHT: usize = 1;
 const HEIGHT_WEIGHT: usize = 2;
+
+// Cut-off after push
+const CUT_OFF_AFTER_PUSH: usize = 20;
 
 /// Keeps track of the current 10x20 Tetris board state. 
 /// 
@@ -28,6 +37,7 @@ const HEIGHT_WEIGHT: usize = 2;
 pub struct GameBoard{
     pub game_matrix: Vec<Vec<u8>>, 
     pub current_piece: Piece,
+    pub seed: <RngAlgorithm as SeedableRng>::Seed,
     pub is_over: bool
 }
 
@@ -46,10 +56,11 @@ impl GameBoard {
     /// # Returns 
     /// 
     /// The newly initialized GameBoard with the specified configurations. 
-    pub fn new(first_piece: Piece, width: usize, height: usize) -> Self {
+    pub fn new(first_piece: Piece, seed: [u8; 16], width: usize, height: usize) -> Self {
         GameBoard {
             game_matrix: vec![vec![0u8; width]; height + 2], //10x22
             current_piece: first_piece,
+            seed: seed,
             is_over: false,
         }
     }
@@ -75,7 +86,9 @@ impl GameBoard {
     /// # Arguments
     /// * `next_piece` - The next falling piece.
     /// 
-    pub fn lock_piece(&mut self, next_piece: Piece){
+    /// Returns how many lines were cleared as a result of the lock
+    pub fn lock_piece(&mut self, next_piece: Piece) -> usize {
+        let mut num_of_cleared_lines: usize = 0;
 
         // Fetches coordinates of the four cells current piece occupies
         // on the game board. Should be computed using origin and offset. 
@@ -93,7 +106,7 @@ impl GameBoard {
         for i in 0..NUM_CELLS {
             if cells[i].1 >= 20 { 
                 self.is_over = true;
-                return;
+                return 0;
             }
         }
 
@@ -103,12 +116,75 @@ impl GameBoard {
             if !self.is_filled(row) {
                 new_game_matrix[new_row_idx] = self.game_matrix[row].clone();
                 new_row_idx += 1;
+            } else {
+                num_of_cleared_lines += 1;
             }
         }
         self.game_matrix = new_game_matrix;
         self.current_piece = next_piece;
+
+        return num_of_cleared_lines;
     }
     
+    // moves everything up a row, checks for game state, if over, and adds a hole in a random section of the newly added lines
+    pub fn apply_garbage(&mut self, num_rows: usize, rng: &mut RngAlgorithm) {
+        if self.is_over || num_rows == 0 {
+            return;
+        }
+    
+        let total_rows = self.game_matrix.len();
+        let width = self.game_matrix[0].len();
+        let num_rows = num_rows.min(total_rows);
+    
+        // Check whether any filled cell is about to be pushed off the top.
+        let mut pushed_off = false;
+        for row in (total_rows - num_rows)..total_rows {
+            for col in 0..width {
+                if self.game_matrix[row][col] != 0 {
+                    pushed_off = true;
+                }
+            }
+        }
+    
+        // Shift every row up by `num_rows`, starting from the top so we don't
+        // overwrite rows before copying them.
+        for row in (num_rows..total_rows).rev() {
+            for col in 0..width {
+                self.game_matrix[row][col] = self.game_matrix[row - num_rows][col];
+            }
+        }
+        // One hole column shared by every garbage row in this batch.
+        // Uses the player's long-lived rng passed in (engine.garbage_rng), NOT a fresh
+        // one from the seed, or every block would get the same hole.
+        let hole = rng.next_u32() as usize % width; 
+    
+        // Fill the new bottom rows with garbage.
+        for row in 0..num_rows {
+            for col in 0..width {
+                if col == hole {
+                    self.game_matrix[row][col] = 0;
+                } else {
+                    self.game_matrix[row][col] = 1; 
+                }
+            }
+        }
+    
+        // check if anything is at or above the 20 block mark area, if so then thats it.
+        let mut in_buffer = false;
+        for row in CUT_OFF_AFTER_PUSH..total_rows {
+            for col in 0..width {
+                if self.game_matrix[row][col] != 0 {
+                    in_buffer = true;
+                }
+            }
+        }
+    
+        if pushed_off || in_buffer {
+            self.is_over = true;
+        }
+    }
+    
+
     /// Checks if the specified `piece` can be placed on the board without 
     /// overlapping with locked pieces or going out of bounds. 
     /// 

@@ -1,6 +1,8 @@
 
 use crate::game_board::GameBoard;
-use crate::randomizer::BagRandomizer;
+use crate::randomizer::{BagRandomizer, RngAlgorithm};
+use rand::SeedableRng;
+use std::collections::VecDeque;
 use crate::parser::{fetch_board_config, fetch_moves, fetch_tetrominoes, fetch_wall_kicks};
 use crate::piece::{Piece, Tetromino, Point, KickType, KickOffsets};
 use crate::piece::RotationCmd;
@@ -19,6 +21,7 @@ pub struct BoardConfig {
     pub gravity_decrease: u8,
     pub lock_delay: u8,
     pub random_seed: [u8; 16],
+    pub garbage_queue_time: i32, // must match the key name in config.json
 }
 
 pub type TetrominoTable = HashMap<String, Tetromino>; 
@@ -64,19 +67,41 @@ pub enum Move {
     E,
 }
 
-/// Contains the main logic that updates the GameBoard on each frame based on user input 
+/// One line of pending garbage waiting in a player's queue.
+///
+/// The hole column isn't stored; it's rolled when the garbage is applied.
+///
+/// # Fields
+/// * `timer` - Frames until this line can land. i32 so it can go below 0 safely
+///   (timers keep counting down on frames where the player doesn't lock a piece).
+/// * `block` - Id of the tick this line was sent on. Lines sent on the same tick
+///   share a block id and get the same hole column.
+#[derive(Debug, Clone, Copy)]
+pub struct GarbageLine {
+    pub timer: i32,
+    pub block: usize,
+}
+
+/// Contains the main logic that updates the GameBoard on each frame based on user input
 /// according to the rules in the project README.
 /// 
 /// # Fields 
 /// * `board` - The current state of the game 
 /// * `randomizer` - A bag of pieces that generates pieces randomly without replacement
 /// * `parser` - An file input parser to read commands and config settings
-/// * `frame_count` - The number of frames since the currently falling piece has been updated. 
+/// * `last_lock` - a record on whether a piece locked this frame, if so, set to the number of lines cleared as a result
+/// * `frame_count` - The number of frames since the currently falling piece has been updated.
+/// * `garbage_queue` - Garbage sent to this player that hasn't landed yet, oldest at the front.
+/// * `garbage_rng` - This player's own RNG for picking garbage hole columns. Lives for the
+///   whole game so each block gets the next value in the sequence.
 pub struct GameEngine {
-    pub board: GameBoard, 
-    pub randomizer: BagRandomizer<Tetromino>, 
-    pub game_config: GameConfig, 
-    frame_count: u8
+    pub board: GameBoard,
+    pub randomizer: BagRandomizer<Tetromino>,
+    pub game_config: GameConfig,
+    pub last_lock: Option<usize>,
+    frame_count: u8,
+    pub garbage_queue: VecDeque<GarbageLine>,
+    pub garbage_rng: RngAlgorithm,
 }
 
 
@@ -90,13 +115,19 @@ impl GameEngine  {
 
         let randomizer = BagRandomizer::from_parts(Self::make_bag(&game_config).into_iter(), game_config.board.random_seed);
 
+        // Separate RNG just for garbage holes, seeded with the same config seed.
+        let garbage_rng = RngAlgorithm::from_seed(game_config.board.random_seed);
+
         Self {
             // cur() returns &Shape; clone it to get an owned Shape. Spawn at col 4, row 20.
             // height + 4: extra hidden rows above the visible board for spawning.
-            board: GameBoard::new(Piece::new(randomizer.cur().clone(), Point(INIT_X, INIT_Y)), width, height),
+            board: GameBoard::new(Piece::new(randomizer.cur().clone(), Point(INIT_X, INIT_Y)), game_config.board.random_seed, width, height),
             randomizer: randomizer, 
             game_config: game_config,
-            frame_count: 0
+            last_lock: None,
+            frame_count: 0,
+            garbage_queue: VecDeque::new(),
+            garbage_rng,
         }
 
     }
@@ -124,6 +155,7 @@ impl GameEngine  {
     /// 
     /// * `cmd` - The Move command for the current frame
     pub fn advance_frame(&mut self, cmd: Move){
+        self.last_lock = None;
         if self.board.is_terminated(){
             return; 
         }
@@ -153,7 +185,7 @@ impl GameEngine  {
                 self.randomizer.next();
                 let shape = self.randomizer.cur().clone(); 
 
-                self.board.lock_piece(Piece::new(shape, Point(INIT_X, INIT_Y)));
+                self.last_lock = Some(self.board.lock_piece(Piece::new(shape, Point(INIT_X, INIT_Y))));
                 self.frame_count = 0; 
                 return; 
             }
@@ -171,7 +203,7 @@ impl GameEngine  {
             let shape = self.randomizer.cur().clone(); 
 
             // May terminate game if the piece goes over top row
-            self.board.lock_piece(Piece::new(shape, Point(INIT_X, INIT_Y)));
+            self.last_lock = Some(self.board.lock_piece(Piece::new(shape, Point(INIT_X, INIT_Y))));
             self.frame_count = 0;
         }
     }
@@ -185,5 +217,63 @@ impl GameEngine  {
     /// Returns the serialization of the current board state.
     pub fn board_state(&self) -> String{
         self.board.serialize()
+    }
+}
+
+/// Advances every player by one frame, then exchanges and applies garbage
+/// Shared by players and bots alike
+///
+/// # Arguments
+/// * `engines` - One engine per player (index 0 = player 1).
+/// * `moves` - This frame's move for each player; `None` = that player doesn't advance
+///   (e.g. their input file ran out).
+/// * `frame` - The current frame number, used as the garbage block id.
+pub fn advance_multiplayer_frame(engines: &mut [GameEngine], moves: &[Option<Move>], frame: usize) {
+    for (engine, command) in engines.iter_mut().zip(moves) {
+        if let Some(command) = command {
+            engine.advance_frame(*command);
+        }
+    }
+
+    // queue sizes before this frame, and how much each player sends
+    let pending = [engines[0].garbage_queue.len(), engines[1].garbage_queue.len()];
+    let sent = [
+        engines[0].last_lock.unwrap_or(0).saturating_sub(1), // doesnt underflow if 0, thx to saturating_sub call
+        engines[1].last_lock.unwrap_or(0).saturating_sub(1),
+    ];
+
+    // cancel your own oldest pending garbage first, send the rest
+    for sender in 0..2 {
+        let receiver = 1 - sender; // if sender is 0, then reciever is 1 vice versa
+        let cancelled = sent[sender].min(pending[sender]);
+        engines[sender].garbage_queue.drain(..cancelled);
+
+        let timer = engines[receiver].game_config.board.garbage_queue_time;
+        let block = frame ; // same frame = same hole
+        for _ in 0..(sent[sender] - cancelled) {
+            engines[receiver].garbage_queue.push_back(GarbageLine { timer/* timer is init to whtv is in game.config */, block });
+        }
+    }
+
+    for engine in engines.iter_mut() {
+        // only on a lock; apply ready blocks oldest first, one hole per block
+        if engine.last_lock.is_some() && !engine.board.is_over {
+            while let Some(front) = engine.garbage_queue.front().copied() { // runs once per frame group, ie. groups that are ready to go where a group is all the garbage lines queued on the same frame
+                if front.timer > 0 {  // we do not add yet
+                    break;
+                }
+                let mut rows = 0;
+                while engine.garbage_queue.front().is_some_and(|line| line.block == front.block) { // compare which frame the consecutive blocks were added, continue until they do not equal
+                    engine.garbage_queue.pop_front();
+                    rows += 1;
+                }
+                // applying garbage handled inside apply_garbage (sets is_over)
+                engine.board.apply_garbage(rows, &mut engine.garbage_rng);
+            }
+        }
+        // every pending line gets one frame closer
+        for line in engine.garbage_queue.iter_mut() {
+            line.timer -= 1;
+        }
     }
 }
