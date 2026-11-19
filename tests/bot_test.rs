@@ -1,10 +1,7 @@
 use p5_tetris::bot::{SinglePlayerBot, MultiPlayerBot, TreeSearchBot, MultiTreeSearchBot};
 use std::path::PathBuf;
 
-// Each module's #[test] functions are reported separately, e.g.
-// `cost_func_tests::test_cost_single_hole ... FAILED`.
-// Run all of them with:   cargo test --test bot_test
-// Run one group with:     cargo test --test bot_test cost_func_tests
+
 #[path = "bot_test_harness/cost_func_tests.rs"]
 mod cost_func_tests;
 #[path = "bot_test_harness/survival_tests.rs"]

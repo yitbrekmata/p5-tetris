@@ -1,10 +1,13 @@
 use crate::game_board::GameBoard;
-use crate::game_engine::{Move, KickTable};
+use crate::game_engine::{Move, KickTable, BoardConfig};
 use crate::piece::{Piece, RotationCmd};
+use crate::randomizer::RngAlgorithm;
+use rand::{Rng, SeedableRng};           // gives from_seed() and the Seed type
 use std::collections::VecDeque;
 use std::sync::{Mutex};
 use std::thread;
 use crate::piece::Point;
+use crate::parser::fetch_board_config;
 use std::path::Path;
 use crate::game_engine::{GameEngine, advance_multiplayer_frame};
 
@@ -16,6 +19,7 @@ struct Node {
     score: Option<i32>,
     move_sequence: Vec<Move>, // the keys/ctrl sequence we would press, to start to the path down to this node. Ev
 }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TetrominoType {
     I, J, L, O, S, Z, T
@@ -25,6 +29,17 @@ pub enum TetrominoType {
 pub enum TetrisAction {
     C, W, L, R, D, H, E
 }
+
+const ALL_ACTIONS: [TetrisAction; 7] = [
+    TetrisAction::C,
+    TetrisAction::W,
+    TetrisAction::L,
+    TetrisAction::R,
+    TetrisAction::D,
+    TetrisAction::H,
+    TetrisAction::E,
+];
+// Soley for the random bot
 
 #[derive(Clone, Copy)]
 pub enum CellState {
@@ -279,11 +294,16 @@ pub struct MultiTreeSearchBot {
     planned_keys: VecDeque<Move>,
 }
 
+pub struct MultiRandomBot { // bot that just does the random move....
+    rng: RngAlgorithm,         // rng it uses to make a sill move
+    next_action: TetrisAction, // piece it moves
+}
+
 // Need a translation method, between our own move types and pieces and the given codes types
 
 
 // convert a TetrisAction THEIR TYPE to our own representation; Move type
-fn to_move(action: TetrisAction) -> Move {
+pub fn to_move(action: TetrisAction) -> Move {
     let to_return = match action {
         TetrisAction::C => Move::C,
         TetrisAction::W => Move::W,
@@ -325,6 +345,27 @@ fn to_action(move_cmd: Move) -> TetrisAction {
     return to_return;
 }
 
+/// Runs the tree search on `engine`'s current board and returns the keys to press
+/// for the current piece. Shared by the single-player and multiplayer bots.
+fn plan_for(engine: &GameEngine) -> VecDeque<Move> {
+    let board = &engine.board;
+
+    // buildthe next_pieces_list: [current, next, next-next, ...]
+    let mut next_pieces_list = vec![board.current_piece.clone()];
+    let mut peek = engine.randomizer.clone(); // clone so peeking doesn't move the real one
+    for _ in 0..SEARCH_DEPTH {
+        peek.next();
+        // Push the next piece ot the list at the spawnpoint
+        next_pieces_list.push(Piece::new(peek.cur().clone(), Point(4, 20)));
+    }
+
+    match find_best_sequence(board, &next_pieces_list, &engine.game_config.wall_kicks, SEARCH_DEPTH, NUM_WORKERS) {
+        Some(keys) => keys.into_iter().collect(),
+        None => VecDeque::from([Move::H]), // everything was invalid, everything hit the top, so just drop it cannot do anything else
+    }
+}
+
+
 impl TreeSearchBot {
     // need some sort of method, that takes that gameboard struct they give us, and convert it into our representation
     // fn game_board_from_state(&self, state: &BoardState) -> GameBoard {
@@ -352,30 +393,17 @@ impl TreeSearchBot {
     }
 }
 
-/// Runs the tree search on `engine`'s current board and returns the keys to press
-/// for the current piece. Shared by the single-player and multiplayer bots.
-fn plan_for(engine: &GameEngine) -> VecDeque<Move> {
-    let board = &engine.board;
-
-    // buildthe next_pieces_list: [current, next, next-next, ...]
-    let mut next_pieces_list = vec![board.current_piece.clone()];
-    let mut peek = engine.randomizer.clone(); // clone so peeking doesn't move the real one
-    for _ in 0..SEARCH_DEPTH {
-        peek.next();
-        // Push the next piece ot the list at the spawnpoint
-        next_pieces_list.push(Piece::new(peek.cur().clone(), Point(4, 20)));
-    }
-
-    match find_best_sequence(board, &next_pieces_list, &engine.game_config.wall_kicks, SEARCH_DEPTH, NUM_WORKERS) {
-        Some(keys) => keys.into_iter().collect(),
-        None => VecDeque::from([Move::H]), // everything was invalid, everything hit the top, so just drop it cannot do anything else
+impl MultiRandomBot {
+    fn random_action(rng: &mut RngAlgorithm) -> TetrisAction {
+        let index = rng.next_u32() as usize % ALL_ACTIONS.len();
+        ALL_ACTIONS[index]
     }
 }
+
 
 // IDEA:
 // Good bot uses tree search
 // bad bot does random move
-
 impl MultiPlayerBot for MultiTreeSearchBot {
     // The bot keeps its OWN copy of the whole 2-player game (both boards + garbage queues).
     // It never sees the real boards, only everyone's actions, so it replays them through
@@ -385,6 +413,7 @@ impl MultiPlayerBot for MultiTreeSearchBot {
     // [my_action, opponent_action], swapping the order for the player-2 bot.
     fn new(config: &Path) -> Self {
         let config = config.to_str().unwrap();
+        // engines[0] is the bots board, and enigine[1] is the enemies board
         let engines = vec![GameEngine::new(config), GameEngine::new(config)];
 
         let planned_keys: VecDeque<Move> = plan_for(&engines[0]); // plan the first piece right away
@@ -432,14 +461,34 @@ impl MultiPlayerBot for MultiTreeSearchBot {
     }
 }
 
+impl MultiPlayerBot for MultiRandomBot {
+    fn new(_config: &Path) -> Self {
+        let _ = _config.to_str().unwrap(); // lowk not even used
+        let board_config: BoardConfig = fetch_board_config();
+
+        let mut rng = RngAlgorithm::from_seed(board_config.random_seed);
+        
+        let next_action = Self::random_action(&mut rng);
+        MultiRandomBot { rng, next_action }
+    }
+
+    fn get_move(&self) -> TetrisAction {
+        self.next_action
+    }
+
+    fn update_with(&mut self, _p_actions: &[TetrisAction]) {
+        // The random bot doesn't care what anyone did; just roll a new action.
+        self.next_action = Self::random_action(&mut self.rng);
+    }
+}
 
 impl SinglePlayerBot for TreeSearchBot {
     fn new(config: &Path) -> Self {
         let engine = GameEngine::new(config.to_str().unwrap());
-        let mut bot_toReturn = TreeSearchBot { engine, planned_keys: VecDeque::new() };
-        bot_toReturn.plan_upcoming_moves();
+        let mut bot_to_return = TreeSearchBot { engine, planned_keys: VecDeque::new() };
+        bot_to_return.plan_upcoming_moves();
 
-        return bot_toReturn;
+        return bot_to_return;
     }
 
     // Runs every frame

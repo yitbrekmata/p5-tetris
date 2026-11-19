@@ -1,7 +1,49 @@
 use p5_tetris::{game_board, parser}; 
 use p5_tetris::game_engine::{GameEngine, Move, advance_multiplayer_frame};
+use p5_tetris::bot::{MultiPlayerBot, MultiTreeSearchBot, MultiRandomBot, TetrisAction, to_move};
 use clap::Parser;
 use std::path::Path;
+use std::fs;
+
+const ALL_ACTIONS: [TetrisAction; 7] = [
+    TetrisAction::C,
+    TetrisAction::W,
+    TetrisAction::L,
+    TetrisAction::R,
+    TetrisAction::D,
+    TetrisAction::H,
+    TetrisAction::E,
+];
+// Soley for the random bot
+
+enum AnyBot {
+    Good(MultiTreeSearchBot),
+    Bad(MultiRandomBot),
+}
+
+impl AnyBot {
+    fn from_name(name: &str, config: &Path) -> AnyBot {
+        match name {
+            "good-bot" => AnyBot::Good(MultiTreeSearchBot::new(config)),
+            "bad-bot"  => AnyBot::Bad(MultiRandomBot::new(config)),
+            _ => panic!("unknown bot: {name} (see --list-bots)"), // AnyBot::Good(MultiTreeSearchBot::new(config)) for the lols and see how far they make it
+        }
+    }
+
+    fn get_move(&self) -> TetrisAction {
+        match self { 
+            AnyBot::Good(bot) => bot.get_move(), 
+            AnyBot::Bad(bot) => bot.get_move() 
+        }
+    }
+
+    fn update_with(&mut self, actions: &[TetrisAction]) {
+        match self { 
+            AnyBot::Good(bot) => bot.update_with(actions), 
+            AnyBot::Bad(bot) => bot.update_with(actions) 
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 struct Args{
@@ -17,6 +59,18 @@ struct Args{
 
     #[arg(long = "resources", default_value = "resources")]
     resources: String,
+
+    #[arg(long = "list-bots")]
+    list_bots: bool,                 // a bool field = a flag with no value
+
+    #[arg(long = "trace-bot-run", requires_all = ["p1", "p2", "o1", "o2"])]
+    trace_bot_run: bool,
+
+    #[arg(long = "p1")] p1: Option<String>,   // bot name for player 1
+    #[arg(long = "p2")] p2: Option<String>,   // bot name for player 2
+    #[arg(long = "o1")] o1: Option<String>,   // trace file to write for player 1
+    #[arg(long = "o2")] o2: Option<String>,   // trace file to write for player 2
+
 }
 
 // Number of board lines to print per player (20 visible rows + 2 hidden spawn rows).
@@ -31,7 +85,17 @@ fn main() {
         .join("cli-tests")
         .join(&args.resources);
 
-    if !args.simulate_inputs_multi_player.is_empty() {
+    // print thie names
+    if args.list_bots {
+        println!("good-bot");
+        println!("bad-bot");
+    }
+
+    else if args.trace_bot_run  {
+        run_bot_game(args.p1, args.p2, args.o1, args.o2, &resource_path);
+    }
+
+    else if !args.simulate_inputs_multi_player.is_empty() {
         run_multi_player(&args.simulate_inputs_multi_player, &resource_path);
     } else {
         run_single_player(&args.simulate_inputs_single_player, &resource_path);
@@ -86,6 +150,57 @@ fn run_multi_player(input_files: &[String], resource_path: &Path) {
     }
 
     print!("{}", side_by_side_print(&engines));
+}
+
+/// Runs one multiplayer game for the bots against each other
+/// then prints final board
+fn run_bot_game(bot1_name: Option<String>, bot2_name: Option<String>, bot1_trace: Option<String>, bot2_trace: Option<String>, resource_path: &Path) {
+    let mut engines = vec![GameEngine::new(resource_path.to_str().unwrap()), GameEngine::new(resource_path.to_str().unwrap())];
+    let mut frame = 0;
+    
+    let mut bot1 = AnyBot::from_name(&bot1_name.unwrap(), resource_path);
+    let mut bot2 = AnyBot::from_name(&bot2_name.unwrap(), resource_path);
+
+    let mut trace1 = String::new(); 
+    let mut trace2 = String::new(); 
+
+
+    while !engines[0].board.is_over && !engines[1].board.is_over && frame < 100000 { // frame check for timeout
+        let action_from_bot1 = bot1.get_move();
+        let action_from_bot2 = bot2.get_move();
+
+        trace1.push(action_to_char(action_from_bot1));
+        trace2.push(action_to_char(action_from_bot2));
+
+        advance_multiplayer_frame(&mut engines, &[Some(to_move(action_from_bot1)), Some(to_move(action_from_bot2))], frame);
+
+
+        bot1.update_with(&[action_from_bot1, action_from_bot2]);
+        bot2.update_with(&[action_from_bot2, action_from_bot1]);
+
+        frame+=1;
+    }
+
+    // do the thing where we write to a file
+    fs::write(bot1_trace.unwrap(), &trace1).expect("failed to write t1.txt");
+    fs::write(bot2_trace.unwrap(), &trace2).expect("failed to write t2.txt");
+
+
+    print!("{}", side_by_side_print(&engines));
+}
+
+// convert an enum Move type (our representation) to a TetrisAction
+fn action_to_char(move_cmd: TetrisAction) -> char {
+    let to_return = match move_cmd {
+        TetrisAction::C => 'C', //weird but im mapping dec -> char
+        TetrisAction::W => 'W',
+        TetrisAction::L => 'L',
+        TetrisAction::R => 'R', 
+        TetrisAction::D => 'D',
+        TetrisAction::H => 'H',
+        TetrisAction::E => 'E',
+    };
+    return to_return;
 }
 
 /// Joins each player's serialized board line by line, separated by four spaces,
