@@ -1,4 +1,3 @@
-use p5_tetris::bot::TetrisAction::C;
 use p5_tetris::game_board::GameBoard;
 use p5_tetris::piece::{KickType, Offset, Piece, Point, Tetromino};
 

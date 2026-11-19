@@ -103,12 +103,6 @@ Our two main goals: the bot clears 40+ lines without topping out, and does it fa
 - parser_tests.rs: check the parsed wall kick table.
 - bot_test.rs: the required bot tests. cost() tests on small hand-drawn boards, as well as a survival test where the bot places 40 pieces without topping out. 
 
-PART 3 KALEB
+The way we ranked a board was through an associated cost value that is determined by the number of holes, total area of wells (exluding the single deepest well), and how high the locked pieces got to on our board. A higher cost means a worse board. The weightings we used to determine how much the number of holes, total area of wells (excluding single deepest), and max height on the board affected our cost value was as follows: 5 points per hole, 2 points per block of well, and 1 point per block in max height.
 
-
-
-## TODO
-- [ Profiling: find the bottleneck and back it up with a profile (required)
-- [ ] Scoring: Kaleb, describe what cost() actually does
-- [ ] Part 3: multiplayer, garbage, good-bot / bad-bot, server + client threads
-
+Multiplayer runs one GameEngine instance per player, and all of them advance together from one frame to the next through a shared function call to advance_multiplayer_frame that is used by the CLI simulator, the bot testing harness, and bot themselves. When a player clears n lines they send `max(l-1, 0)` garbage lines to their opponent. Information about these garbage lines are put in a struct that store a timer value and block value. The timer value counts down from `garbage_queue_time` as set in our config file down to 0, which is when the garbage lines are then added to the opponent. The block value is the column number in our garbage line our hole is going to be in, recall lines loaded at the same time have the same hole value. The good bot leverages the tree search algorithm that was described previously, and the bad bot would randomly select a move to make from the action list. 
