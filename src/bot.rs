@@ -10,6 +10,9 @@ use crate::piece::Point;
 use crate::parser::fetch_board_config;
 use std::path::Path;
 use crate::game_engine::{GameEngine, advance_multiplayer_frame};
+use std::str::FromStr;
+use std::io;
+use std::io::{Error, ErrorKind, Result};
 
 /// A single Node to search in our tree, which has a board, and a depth, so we can record how deep to go
 #[derive(Clone)]
@@ -28,6 +31,26 @@ pub enum TetrominoType {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TetrisAction {
     C, W, L, R, D, H, E
+}
+
+impl FromStr for TetrisAction {
+    type Err = io::Error;
+
+    fn from_str(s: &str) -> io::Result<Self> {
+        match s {
+            "C" => Ok(TetrisAction::C),
+            "W" => Ok(TetrisAction::W),
+            "L" => Ok(TetrisAction::L),
+            "R" => Ok(TetrisAction::R),
+            "D" => Ok(TetrisAction::D),
+            "H" => Ok(TetrisAction::H),
+            "E" => Ok(TetrisAction::E),
+            other => Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("unknown action: {other}"),
+            )),
+        }
+    }
 }
 
 const ALL_ACTIONS: [TetrisAction; 7] = [

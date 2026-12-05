@@ -165,7 +165,7 @@ fn run_bot_game(bot1_name: Option<String>, bot2_name: Option<String>, bot1_trace
     let mut trace2 = String::new(); 
 
 
-    while !engines[0].board.is_over && !engines[1].board.is_over && frame < 100000 { // frame check for timeout
+    while !engines[0].board.is_over && !engines[1].board.is_over{ // frame check for timeout
         let action_from_bot1 = bot1.get_move();
         let action_from_bot2 = bot2.get_move();
 

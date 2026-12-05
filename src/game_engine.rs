@@ -277,3 +277,13 @@ pub fn advance_multiplayer_frame(engines: &mut [GameEngine], moves: &[Option<Mov
         }
     }
 }
+
+pub fn check_multiplayer_over(engines: &mut[GameEngine]) -> bool{
+    for engine in engines{
+        if engine.board().is_over{
+            return true;
+        }
+    }
+
+    return false;
+}
