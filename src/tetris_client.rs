@@ -96,6 +96,7 @@ impl<'a> GameConnection<'a> {
 
     loop{
         let line = self.read_line()?;
+        println!("{}", line);
         let mut tokens = line.split_whitespace(); 
 
 
@@ -104,7 +105,6 @@ impl<'a> GameConnection<'a> {
                 let frame_number: usize = tokens.next().unwrap().parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?; 
                 let p1_move = tokens.next().unwrap().parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?; 
                 let p2_move  = tokens.next().unwrap().parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-                
                 result.ticks += 1; 
                 // read frame info
                 // pass to bot with update_with() 
@@ -147,6 +147,7 @@ impl<'a> GameConnection<'a> {
 
   fn send_line(&mut self, message: &str) -> io::Result<()>{
     self.connection.get_mut().write_all(format!("{message}\n").as_bytes())?;
+    self.connection.get_mut().flush();
     Ok(())
   }
    

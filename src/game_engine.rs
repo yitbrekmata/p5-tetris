@@ -8,7 +8,8 @@ use crate::piece::{Piece, Tetromino, Point, KickType, KickOffsets};
 use crate::piece::RotationCmd;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-
+use std::str::FromStr;
+use std::fmt::Display;
 const INIT_X : i32 = 4; 
 const INIT_Y : i32 = 20; 
 
@@ -65,6 +66,23 @@ pub enum Move {
     D,
     H,
     E,
+}
+
+impl FromStr for Move {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "C" => Ok(Self::C),
+            "W" => Ok(Self::W),
+            "L" => Ok(Self::L),
+            "R" => Ok(Self::R),
+            "D" => Ok(Self::D),
+            "H" => Ok(Self::H),
+            "E" => Ok(Self::E),
+            _ => Err(format!("Invalid move: {}", s)),
+        }
+    }
 }
 
 /// One line of pending garbage waiting in a player's queue.
@@ -278,12 +296,21 @@ pub fn advance_multiplayer_frame(engines: &mut [GameEngine], moves: &[Option<Mov
     }
 }
 
-pub fn check_multiplayer_over(engines: &mut[GameEngine]) -> bool{
-    for engine in engines{
-        if engine.board().is_over{
-            return true;
-        }
+// -1 means still going, 0 means draw, 1 means player 1 win, 2 means player 2 win
+pub fn check_multiplayer_over(engines: &mut[GameEngine; 2]) -> i8{
+    let mut result = 0; 
+
+    if engines[0].board().is_over && engines[1].board().is_over{
+        return 0; 
     }
 
-    return false;
+    if !engines[0].board().is_over && engines[1].board().is_over{
+        return 1;
+    }
+
+    if engines[0].board().is_over && !engines[1].board().is_over{
+        return 2; 
+    }
+
+    return -1; 
 }

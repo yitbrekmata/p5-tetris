@@ -8,7 +8,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use crate::game_engine::{self, GameEngine};
 use std::time::{Instant, Duration};
 
-use crate::bot::TetrisAction;
+use crate::game_engine::Move;
 use crate::tetris_client::Client;
 pub struct Server{
     players : Vec<String>,
@@ -17,28 +17,31 @@ pub struct Server{
 
 pub enum ServerCmd{
     Matchmake(MatchRequest), 
-    Input(TetrisAction),
+    Input(Move),
     Leaderboard(Sender<ClientCmd>),
     Ignore
 }
 
+#[derive(Clone)]
 pub enum ClientCmd{
     Gameover(String),
     Gamestarted(u8, u64), 
     Queueing,
-    Frame(u8, TetrisAction, TetrisAction),
+    Frame(usize, Move, Move),
     Leaderboard(Leaderboard),
+    OK,
     Err
 }
 
 pub enum NetworkCmd{
-    Matchmake(String), 
-    Input(TetrisAction), 
+    Matchmake(String),
+    Register(String), 
+    Input(Move), 
     Leaderboard, 
     Ignore
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Leaderboard{
     pub leaderboard: Vec<String>
 }
@@ -66,7 +69,7 @@ pub struct MatchRequest{
 // loss = 0, win = 1, draw = 2
 pub struct GameResult{
     pub win: i8, 
-    pub ticks: u64
+    pub ticks: usize
 }
 
 // main thread listens for connections 
@@ -88,9 +91,9 @@ impl Server{
         let (leaderboard_tx, leaderboard_rx) = channel(); 
         let (matchmaker_tx, matchmaker_rx) = channel(); 
 
-        thread::spawn(move ||{
-            Self::leaderboard_manager(leaderboard_rx); 
-        });
+        // thread::spawn(move ||{
+        //     Self::leaderboard_manager(leaderboard_rx); 
+        // });
 
         thread::spawn(move ||{
             Self::matchmaker_manager(matchmaker_rx); 
@@ -109,9 +112,7 @@ impl Server{
 
     // listens on rx for commands to update the state of the server (match make, leaderboard)
     pub fn leaderboard_manager(rx: Receiver<ServerCmd>) -> io::Result<()>{
-        while let Ok(cmd) = rx.recv(){
-
-        }
+        todo!()
     }
 
     // maintains connection between a single client. sends one-shot messages to matchmaker and leaderboard managers. 
@@ -156,6 +157,7 @@ impl Server{
                 NetworkCmd::Leaderboard => {
                     tx_leaderboard.send(ServerCmd::Leaderboard(tx_writer.clone()));
                 }
+                NetworkCmd::Register(username) => {tx_writer.send(ClientCmd::OK);}
                 NetworkCmd::Ignore => {}
             }
 
@@ -170,9 +172,10 @@ impl Server{
             let line = match cmd {
                 ClientCmd::Gameover(result) => format!("GAMEOVER {}", result),
                 ClientCmd::Gamestarted(frame, seed) => format!("GAME_STARTED {} {}", frame, seed),
-                ClientCmd::Frame(frame, p1, p2) => format!("FRAME {} {} {}", frame, p1, p2),
+                ClientCmd::Frame(frame, p1, p2) => format!("FRAME {} {:?} {:?}", frame, p1, p2),
                 ClientCmd::Queueing => "QUEUEING".to_string(),
                 ClientCmd::Err => "ERR".to_string(),
+                ClientCmd::OK => "OK".to_string(),
                 ClientCmd::Leaderboard(board) => format!("LEADERBOARD {:?}", board),
             };
             if send_line(&mut writer, &line).is_err() {
@@ -188,11 +191,9 @@ impl Server{
         while let Ok(cmd) = rx.recv(){
             match cmd{
                 ServerCmd::Matchmake(request) => {
+                    request.tx_client.send(ClientCmd::Queueing);
                     if let Some(waiting) = waiting.take(){
-                        let (p1_tx, p1_rx) = channel(); 
-                        let (p2_tx, p2_rx) = channel(); 
  
-
                         let p1 = ClientConnection{
                             username: waiting.username, 
                             tx_client: waiting.tx_client, 
@@ -202,8 +203,11 @@ impl Server{
                         let p2 = ClientConnection{
                             username: request.username, 
                             tx_client: request.tx_client,
-                            rx_client: waiting.rx_client
+                            rx_client: request.rx_client
                         };
+
+                        p1.tx_client.send(ClientCmd::Gamestarted(0, 0));
+                        p2.tx_client.send(ClientCmd::Gamestarted(0, 0));
 
                         thread::spawn(move ||{
                             Self::simulate_game(p1, p2); 
@@ -229,39 +233,47 @@ impl Server{
 
     // a single thread runs this
     pub fn simulate_game(player_one: ClientConnection, player_two: ClientConnection) -> io::Result<GameResult>{
-        let mut frame = 0; 
-        let engines = [GameEngine::new(""), GameEngine::new("")]; 
+        let mut frame: usize = 0; 
+        let mut engines = [GameEngine::new(""), GameEngine::new("")]; 
         let tick_duration = Duration::from_secs_f64(1.0 / 60.0); 
         let mut next_tick = Instant::now(); 
 
-        let mut player_one_move = None; 
-        let mut player_two_move = None; 
-        while !game_engine::check_multiplayer_over(&mut engines){
-            if let Ok(cmd) = player_one.rx_client.try_recv() && player_one_move.is_none(){
+        loop{
+            let mut player_one_move = Move::E; 
+            let mut player_two_move = Move::E; 
+            
+            if let Ok(cmd) = player_one.rx_client.try_recv(){
                 if let ServerCmd::Input(action) = cmd{
-                    player_one_move = Some(action); 
+                    player_one_move = action; 
                 }
             }
 
-            if let Ok(cmd) = player_two.rx_client.try_recv() && player_two_move.is_none(){
+            if let Ok(cmd) = player_two.rx_client.try_recv() {
                 if let ServerCmd::Input(action) = cmd{
-                    player_two_move = Some(action); 
+                    player_two_move = action; 
                 }
             }
 
-            game_engine::advance_multiplayer_frame(&mut engines, &[player_one_move.take(), player_two_move.take()], frame);
+            game_engine::advance_multiplayer_frame(&mut engines, &[Some(player_one_move), Some(player_two_move)], frame);
 
-            player_one.tx_client.send(ClientCmd::Frame(frame, (), ()));
-            player_two.tx_client.send(ClientCmd::Frame(frame, )); 
-
+            let frame_desc = ClientCmd::Frame(frame, player_one_move, player_two_move); 
+            player_one.tx_client.send(frame_desc.clone());
+            player_two.tx_client.send(frame_desc.clone()); 
             frame += 1; 
+            if game_engine::check_multiplayer_over(&mut engines) >= 0{
+                break; 
+            }
             next_tick += tick_duration; 
             thread::sleep(next_tick.saturating_duration_since(Instant::now()));
         }
 
         // send game over
+        let result = GameResult{
+            win : game_engine::check_multiplayer_over(&mut engines), 
+            ticks: frame
+        }; 
 
-        Ok(())
+        Ok(result)
     } 
 }
 
@@ -287,6 +299,7 @@ fn send_line(connection: &mut BufWriter<TcpStream>, message: &str) -> io::Result
 // if there is some malformed input the method returns an Ignore enum for the server to handle
 fn parse_server_tcp(connection: &mut BufReader<TcpStream>) -> io::Result<NetworkCmd> {
     let line = read_line(connection)?;
+    println!("{}", line);
     let mut tokens = line.split_whitespace();
 
     match tokens.next() {
@@ -307,6 +320,15 @@ fn parse_server_tcp(connection: &mut BufReader<TcpStream>) -> io::Result<Network
         }
 
         Some("LEADERBOARD") => Ok(NetworkCmd::Leaderboard),
+
+        Some("REGISTER") => {
+            match tokens.next(){
+                Some(username) => {
+                    Ok(NetworkCmd::Register(username.to_string()))
+                }
+                None => Ok(NetworkCmd::Ignore),
+            }
+        }
 
         _ => Ok(NetworkCmd::Ignore),
     }
