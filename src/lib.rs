@@ -8,3 +8,4 @@ pub mod tetris_client;
 pub mod tetris_thread_server;
 pub mod tetris_process_server;
 pub mod common;
+pub mod tetris_async_server;
