@@ -252,7 +252,7 @@ fn try_mark_busy(state: &SharedState, username: &str) -> bool {
 }
 
 // builds the whole LEADERBOARD reply
-// highest elo first, if two bots have the same elo the one smaller name goes first alpahteically
+//highest elo first, if two bots have the same elo the one smaller name goes first alpahteically
 fn leaderboard_text(state: &SharedState) -> String{
     let mut rows: Vec<(String, PlayerStats)> = Vec::new(); // copy everything out so we let go of the lock quickly
     {
@@ -261,7 +261,7 @@ fn leaderboard_text(state: &SharedState) -> String{
             rows.push((name.clone(), stats.clone()));
         }
 
-    } // relase lock by this pt
+    } //relase lock by this pt
 
     rows.sort_by(|a, b| {
         if a.1.elo > b.1.elo{
@@ -275,13 +275,58 @@ fn leaderboard_text(state: &SharedState) -> String{
         }
     });
 
+
     let mut text = format!("LEADERBOARD {}", rows.len());
     for i in 0..rows.len(){
         let name = &rows[i].0;
-        let stats = &rows[i].1;
+        let stats =  &rows[i].1;
         let rank = i + 1;
         let elo = stats.elo.round() as i64;
-        text += &format!("\n{} {} {} {} {} {}", rank, name, elo, stats.wins, stats.losses, stats.draws);
+        text += &format!( "\n{} {} {} {} {} {}", rank, name, elo, stats.wins, stats.losses, stats.draws);
     }
     return text;
+}
+
+// Matchmaker task holds the waiting players and pairs them up
+// currently FIFO: as soon as 2 are waiting, the 2 oldest play
+// TODO FOR PART 5 : make this better, i.e pair the closest elo and allow a bigger elo gap or smth
+async fn matchmaker_manager(mut rx_matchmaker: UnboundedReceiver<MatchmakerMsg>, state: SharedState, config: AsyncServerConfig){
+    let mut waiting: Vec<MatchRequest> = Vec::new();
+    loop
+    {
+        let msg = match rx_matchmaker.recv().await{
+            Some(msg) => msg,
+            None => break,
+        };
+
+        match msg {
+
+            
+            MatchmakerMsg::Join(request) => {
+                waiting.push(request);
+            }
+            MatchmakerMsg::Leave(username) =>
+            {
+                // only matters if they're still waiting
+                // (if they're in a game, simulate_game notices on its own)
+                let mut found_at: Option<usize> = None;
+                for i in 0..waiting.len(){
+                    if waiting[i].username == username{
+                        found_at = Some(i);
+                    }
+                }
+                if let Some(i ) = found_at{
+                    waiting.remove(i);
+                    state.lock().unwrap().busy_players.remove( &username );
+                }
+            }
+        }
+
+        // start as many games as possible
+        while waiting.len() >= 2 {
+            let player_one = waiting.remove(0);
+            let player_two = waiting.remove(0);
+            tokio::spawn(simulate_game(player_one, player_two, state.clone(), config.clone() ) );
+        }
+    }
 }
