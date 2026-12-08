@@ -301,7 +301,7 @@ async fn matchmaker_manager(mut rx_matchmaker: UnboundedReceiver<MatchmakerMsg>,
 
         match msg {
 
-            
+
             MatchmakerMsg::Join(request) => {
                 waiting.push(request);
             }
@@ -328,5 +328,142 @@ async fn matchmaker_manager(mut rx_matchmaker: UnboundedReceiver<MatchmakerMsg>,
             let player_two = waiting.remove(0);
             tokio::spawn(simulate_game(player_one, player_two, state.clone(), config.clone() ) );
         }
+    }
+}
+
+// Game task
+// runs one whole game at 60 tps, DOES NOT WAIT FOR CLIENT
+//on every  tick ( as SPEC STATES): take inputs -> apply them -> send FRAME then check if game over
+async fn simulate_game(mut player_one: MatchRequest, mut player_two: MatchRequest, state: SharedState, config: AsyncServerConfig){
+    // {server start time},{game number}, so  never repeats
+    let game_id;
+    {
+        let mut state = state.lock().unwrap();
+        state.game_count += 1;
+        game_id = format!("{}-{}", state.start_time, state.game_count);
+    }
+
+    // GameEngine::new will reads json files from disk, which blocks
+    let resources = config.resources.clone();
+    let engine_setup = tokio::task::spawn_blocking(move || {
+        return [GameEngine::new(&resources), GameEngine::new(&resources)];
+
+    });
+    let mut engines = engine_setup.await.unwrap();
+
+    // never use this seed i think b/c we just use the config.json seed always?
+    let seed: u64 = 0;
+    let _ = player_one.tx_client.send(format!("GAME_START 0 {}", seed)); //throw away, unsused results
+    let _ = player_two.tx_client.send(format!("GAME_START 1 {}", seed));
+
+    //for trace file, every applied move gets added on
+    let mut p1_trace = String::new();
+    let mut p2_trace = String::new();
+
+    // keep it in mem, only write at the end so as to not slow down game
+    let mut tick_times: Vec<Instant> = Vec::new();
+
+    // fires every TICK_MICROS
+    let mut ticker = tokio::time::interval(Duration::from_micros(TICK_MICROS));
+    let mut frame: usize = 0;
+
+    // 0 = draw, 
+    //1 = player one won, 
+    // 2 = player two won - same as check_multiplayer_over)
+    let mut winner: i8;
+
+    loop{
+        ticker.tick().await;
+        // TIMESTAMP
+        tick_times.push(Instant::now());
+
+        // step 1: take whatever is in each input slot
+        let (p1_move, p1_left) = take_input(&mut player_one.rx_inputs);
+        let (p2_move, p2_left) = take_input(&mut player_two.rx_inputs);
+
+        // disconnected = LOSE
+        // both disconnected = DRAW
+        if p1_left && p2_left{
+            winner = 0;
+            break;
+        }
+        if p1_left {
+            winner = 2;
+            break;
+        }
+        if p2_left{
+            winner = 1;
+            break;
+        }
+
+        // step 2: apply moves, in order!
+        game_engine::advance_multiplayer_frame(&mut engines, &[Some(p1_move), Some(p2_move)], frame);
+        p1_trace += &format!("{:?}", p1_move);
+        p2_trace += &format!("{:?}", p2_move);
+
+        // step 3; tell both players what actually got applied
+        let frame_line = format!("FRAME {} {:?} {:?}", frame, p1_move, p2_move);
+        let _ = player_one.tx_client.send(frame_line.clone());
+        let _ = player_two.tx_client.send(frame_line);
+        frame += 1;
+        
+
+        // step 4. check - did someone top out?
+        winner = game_engine::check_multiplayer_over(&mut engines);
+        if winner >= 0{
+            break;
+        }
+        // ran out of time = draw
+        if frame >= config.max_game_ticks{
+            winner = 0;
+            break;
+
+        }
+    }
+
+    // give results to each player
+    let p1_result;
+    let p2_result;
+    if winner == 1{
+        p1_result = "WIN";
+        p2_result = "LOSS";
+    }
+    else if winner == 2
+    {
+
+        p2_result = "WIN";
+        p1_result = "LOSS";
+    }
+    else{
+        p1_result = "DRAW";
+        p2_result = "DRAW";
+    }
+    let _ = player_one.tx_client.send(format!("GAMEOVER {}", p1_result));
+    let _ = player_two.tx_client.send(format!("GAMEOVER {}", p2_result));
+
+    // update both elos, cna use ONE lock, then let both players queue again
+    let copy_of_players;
+    {
+        let mut state = state.lock().unwrap();
+        update_elo(&mut state.players, &player_one.username, &player_two.username, winner);
+        state.busy_players.remove(&player_one.username);
+        state.busy_players.remove(&player_two.username);
+        copy_of_players = state.players.clone();
+    } // lock released before we do .await below
+    save_leaderboard(&copy_of_players, &game_id).await;
+
+    //  line 1 is player one's moves, line 2 is player twos moves
+    if let Some(dir) = &config.trace_dir
+    {
+        let path = format!("{}/{}.txt", dir, game_id);
+        let contents = format!("{}\n{}\n", p1_trace, p2_trace);
+        let _ = tokio::fs::write(path, contents).await;
+    }
+
+    // tick stats file
+    if let Some(dir) = &config.tick_stats{
+        let path = format!("{}/{}.txt", dir, game_id);
+        let contents = tick_stats_text(&tick_times);
+        let _ = tokio::fs::write(path, contents).await;
     }
 }
