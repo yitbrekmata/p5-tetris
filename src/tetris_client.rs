@@ -1,10 +1,9 @@
-use crate::tetris_server::{Leaderboard, GameConnection};
+use crate::common::{Leaderboard, GameConnection, GameResult};
 use crate::bot::{MultiPlayerBot};
 use std::io;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::io::{Error, ErrorKind};
 use std::net::TcpStream;
-use crate::tetris_server::GameResult;
 
 // Connection to server
 pub struct Client {

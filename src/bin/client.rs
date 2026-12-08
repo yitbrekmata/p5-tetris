@@ -1,6 +1,6 @@
 use p5_tetris::bot::{MultiTreeSearchBot, MultiPlayerBot};
 use p5_tetris::tetris_client::{Client};
-use p5_tetris::tetris_server::GameConnection;
+use p5_tetris::common::GameConnection;
 use std::io; 
 use std::io::{Error, ErrorKind};
 use std::net::TcpStream;

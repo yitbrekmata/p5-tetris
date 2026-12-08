@@ -1,55 +1,20 @@
 use std::collections::VecDeque;
-use std::io::{Error, ErrorKind};
 use std::net::{TcpListener, TcpStream};
 use std::io;
-use std::io::{BufRead, Write, BufReader, BufWriter};
+use std::io::{BufReader, BufWriter};
 use std::thread;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, SendError, Sender, channel};
 use crate::game_engine::{self, GameEngine};
 use std::time::{Instant, Duration};
 
 use crate::game_engine::Move;
-use crate::tetris_client::Client;
-pub struct Server{
-    players : Vec<String>,
-    match_queue: VecDeque<String>
-}
+use crate::common::{ClientCmd, NetworkCmd, Leaderboard, GameResult, send_line, parse_server_tcp};
 
 pub enum ServerCmd{
     Matchmake(MatchRequest), 
     Input(Move),
     Leaderboard(Sender<ClientCmd>),
     Ignore
-}
-
-#[derive(Clone)]
-pub enum ClientCmd{
-    Gameover(String),
-    Gamestarted(u8, u64), 
-    Queueing,
-    Frame(usize, Move, Move),
-    Leaderboard(Leaderboard),
-    OK,
-    Err
-}
-
-pub enum NetworkCmd{
-    Matchmake(String),
-    Register(String), 
-    Input(Move), 
-    Leaderboard, 
-    Ignore
-}
-
-#[derive(Debug, Clone)]
-pub struct Leaderboard{
-    pub leaderboard: Vec<String>
-}
-
-pub struct GameConnection<'a>{
-    pub player_id: u8, 
-    pub seed: u64,
-    pub connection: &'a mut BufReader<TcpStream>
 }
 
 pub struct ClientConnection{
@@ -64,13 +29,13 @@ pub struct MatchRequest{
     pub rx_client: Receiver<ServerCmd>
 }
 
+pub struct Server{
+    players : Vec<String>,
+    match_queue: VecDeque<String>
+}
+
 // method to run an actual game across network (will be spawned to run in a thread)
 
-// loss = 0, win = 1, draw = 2
-pub struct GameResult{
-    pub win: i8, 
-    pub ticks: usize
-}
 
 // main thread listens for connections 
 // connects then spins up a thread that handles connection with that client and listens for specific commands 
@@ -85,7 +50,7 @@ impl Server{
     // listens for connections to the server and spins up threads to handle 
     // each  client has a channel to send the main server requests to update the leaderboard 
     // and add a client to the queue for matchmaking. 
-    pub fn main_server(server_addr: &str) -> io::Result<()>{
+    pub fn main_server(server_addr: &str) -> io::Result<()> {
         let listener = TcpListener::bind(server_addr)?; 
 
         let (leaderboard_tx, leaderboard_rx) = channel(); 
@@ -257,8 +222,13 @@ impl Server{
             game_engine::advance_multiplayer_frame(&mut engines, &[Some(player_one_move), Some(player_two_move)], frame);
 
             let frame_desc = ClientCmd::Frame(frame, player_one_move, player_two_move); 
-            player_one.tx_client.send(frame_desc.clone());
-            player_two.tx_client.send(frame_desc.clone()); 
+            let res_player1_client = player_one.tx_client.send(frame_desc.clone());
+            let res_player2_client = player_two.tx_client.send(frame_desc.clone()); 
+
+            if res_player1_client.is_err() || res_player2_client.is_err() {
+                // do something for debugging
+            }
+
             frame += 1; 
             if game_engine::check_multiplayer_over(&mut engines) >= 0{
                 break; 
@@ -275,61 +245,4 @@ impl Server{
 
         Ok(result)
     } 
-}
-
-// sends specified message to the server
-fn read_line(connection: &mut BufReader<TcpStream>) -> io::Result<String>{
-    let mut buf = String::new(); 
-    let bytes = connection.read_line(&mut buf)?; 
-
-    if bytes == 0{
-        return Err(Error::new(ErrorKind::UnexpectedEof, "Unexpectedly reached eof"));
-    }
-
-    return Ok(buf.trim_end().to_string());
-}
-
-fn send_line(connection: &mut BufWriter<TcpStream>, message: &str) -> io::Result<()>{
-    connection.write_all(format!("{message}\n").as_bytes())?;
-    connection.flush();
-    Ok(())
-}
-
-// reads TCP connection by a single line and returns the appropriate network command a server can recieve. 
-// if there is some malformed input the method returns an Ignore enum for the server to handle
-fn parse_server_tcp(connection: &mut BufReader<TcpStream>) -> io::Result<NetworkCmd> {
-    let line = read_line(connection)?;
-    println!("{}", line);
-    let mut tokens = line.split_whitespace();
-
-    match tokens.next() {
-        Some("INPUT") => {
-            match tokens.next().and_then(|s| s.parse().ok()) {
-                Some(action) => Ok(NetworkCmd::Input(action)),
-                None => Ok(NetworkCmd::Ignore),
-            }
-        }
-
-        Some("MATCHMAKE") => {
-            match tokens.next() {
-                Some(username) => {
-                    Ok(NetworkCmd::Matchmake(username.to_string()))
-                }
-                None => Ok(NetworkCmd::Ignore),
-            }
-        }
-
-        Some("LEADERBOARD") => Ok(NetworkCmd::Leaderboard),
-
-        Some("REGISTER") => {
-            match tokens.next(){
-                Some(username) => {
-                    Ok(NetworkCmd::Register(username.to_string()))
-                }
-                None => Ok(NetworkCmd::Ignore),
-            }
-        }
-
-        _ => Ok(NetworkCmd::Ignore),
-    }
 }
