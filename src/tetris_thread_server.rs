@@ -355,3 +355,33 @@ fn tick_stats_text(tick_times: &Vec<Instant>) -> String{
     }
     text
 }
+
+// Leaderboard 
+// reads the leaderboard back from disk
+//we start with an empty leaderboard if the file is empty
+async fn load_leaderboard() -> HashMap<String, PlayerStats>{
+    let file_contents = match tokio::fs::read_to_string(LEADERBOARD_FILE).await{
+        Ok(text) => text,
+        Err(_) => return HashMap::new(),
+    };
+    match serde_json::from_str(&file_contents){
+        Ok(players) => return players,
+        Err(_) => return HashMap::new(),
+    }
+}
+
+// write the leaderboard to a temp file, then renames it over the real one
+// if we crash in the middle of writing can't leave a half written file, partial failure?
+// temp_name keeps the temp files to prevent collides
+async fn save_leaderboard(players: &HashMap<String, PlayerStats>, temp_name: &str) {
+    let json = match serde_json::to_string(players){
+        Ok(json) => json,
+        Err(_) => return,
+    };
+
+    let temp_path = format!("{}.{}.tmp", LEADERBOARD_FILE, temp_name);
+    if tokio::fs::write(&temp_path, json).await.is_ok()
+    {
+        let _ = tokio::fs::rename(&temp_path, LEADERBOARD_FILE).await;
+    }
+}
