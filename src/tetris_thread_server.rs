@@ -246,3 +246,112 @@ impl Server{
         Ok(result)
     } 
 }
+
+// empties a player's input channel
+// the FIRST input since the last tick is the one that counts we'll throw away the extras
+fn take_input(rx_inputs: &mut UnboundedReceiver<Move>) -> (Move, bool){
+    let mut action = Move::E;   
+    let mut got_one = false;
+
+    loop{
+        match rx_inputs.try_recv(){
+            Ok(new_move) => {
+                if !got_one{
+                    action = new_move;
+                    got_one = true;
+                }
+                // else- slot already full, throw this one away
+            }
+            Err(TryRecvError::Empty) => {
+                return (action, false);   //nothing left to read
+            }
+            Err(TryRecvError::Disconnected) => {
+                return (action, true);    // their client_manager ended, they left
+            }
+        }
+    }
+}
+
+// elo formula, basically straight from the spec
+// score = 1 for a win, 0.5 is a draw, 0 a loss
+fn update_elo(players: &mut HashMap<String, PlayerStats>, p1_name: &str, p2_name: &str, winner: i8){
+    // have to copy the old stats first
+    let p1_old = match players.get(p1_name){
+        Some(stats) => stats.clone(),
+        None => return,
+    };
+    let p2_old = match players.get(p2_name){
+        Some(stats) => stats.clone(),
+        None => return,
+    };
+
+    let p1_score;
+    let p2_score;
+    if winner == 1{ //p1 won
+        p1_score = 1.0;
+        p2_score = 0.0;
+    }
+
+
+    else if winner == 2 { // p2 won
+        p1_score = 0.0;
+        p2_score = 1.0;
+    }
+    else
+    { // draw
+        p1_score = 0.5;
+        p2_score = 0.5;
+    }
+
+    let p1_expected = 1.0 / (1.0 +  f64::powf(10.0, ( p2_old.elo - p1_old.elo )/ 400.0) );
+    let p2_expected = 1.0 / (1.0 +  f64::powf(10.0, ( p1_old.elo - p2_old.elo )/ 400.0) );
+
+    // player one
+    if let Some(stats) = players.get_mut(p1_name){
+        stats.elo = p1_old.elo + ELO_K * (p1_score - p1_expected);
+        if winner == 1{
+            stats.wins += 1;
+        }
+        else if winner == 2{
+            stats.losses += 1;
+        }
+        else{
+            stats.draws += 1;
+        }
+    }
+
+    // p2
+    if let Some(stats) = players.get_mut(p2_name)
+    {
+        stats.elo = p2_old.elo + ELO_K * (p2_score - p2_expected);
+        if winner == 2{
+            stats.wins += 1;
+        }
+        else if winner == 1{
+            stats.losses += 1;
+        }
+        else{
+            stats.draws += 1;
+        }
+    }
+}
+
+// interval ik = tk - t(k-1)
+// both in ms, one line per tick starts at k = 1
+fn tick_stats_text(tick_times: &Vec<Instant>) -> String{
+    let mut text = String::new();
+    if tick_times.len() == 0
+    {
+        return text;
+    }
+    let first_tick = tick_times[0];
+    for k in 1..tick_times.len()
+    {
+        let interval = tick_times[k].duration_since(tick_times[k - 1]).as_micros() as i64;
+        let since_start = tick_times[k].duration_since(first_tick).as_micros() as i64;
+        let should_be_at = (k as i64) * (TICK_MICROS as i64);
+        let lateness = since_start - should_be_at;
+        text += &format!("{} {} {}\n", k, interval, lateness);
+    }
+    text
+}
