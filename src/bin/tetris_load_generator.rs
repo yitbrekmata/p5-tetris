@@ -32,8 +32,6 @@ fn input_path(file: &str) -> String {
 async fn main(){
 
     let mut tasks = JoinSet::new();
-    
-    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
 
 
     for i in 0..NUM_CLIENTS {
