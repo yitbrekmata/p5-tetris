@@ -398,6 +398,7 @@ pub struct MultiTreeSearchBot {
     bot_type: TreeSearchBotType,  // decides cost function + search depth
 }
 
+#[derive(Clone)]
 pub struct MultiRandomBot { // bot that just does the random move....
     rng: RngAlgorithm,         // rng it uses to make a sill move
     next_action: TetrisAction, // piece it moves

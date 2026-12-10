@@ -42,8 +42,10 @@ struct Args {
 }
 
 async fn send(connection: &mut BufReader<TcpStream>, message: &str) -> Result<()> {
-    connection.get_mut().write_all(message.as_bytes()).await?;
-    connection.get_mut().write_all(b"\n").await
+    connection
+        .get_mut()
+        .write_all(format!("{message}\n").as_bytes())
+        .await
 }
 
 async fn receive(connection: &mut BufReader<TcpStream>) -> Result<String> {
@@ -62,9 +64,12 @@ fn protocol_error(stage: &str, response: &str) -> Error {
 }
 
 // Async sockets allow cancellation even while waiting indefinitely for a match.
-async fn play_game(connection: &mut BufReader<TcpStream>, username: &str) -> Result<()> {
+async fn play_game(
+    connection: &mut BufReader<TcpStream>,
+    username: &str,
+    bot: &mut MultiRandomBot,
+) -> Result<()> {
     send(connection, &format!("MATCHMAKE {username}")).await?;
-    let mut bot = MultiRandomBot::new(Path::new(""));
     loop {
         let line = receive(connection).await?;
         let invalid = || protocol_error("matchmaking", &line);
@@ -125,6 +130,7 @@ async fn run_client(
     completed: &AtomicUsize,
     failed: &AtomicUsize,
     active: &AtomicUsize,
+    mut bot: MultiRandomBot,
 ) {
     random_wait().await;
     let mut registered = false;
@@ -143,7 +149,7 @@ async fn run_client(
                 {
                     // Active includes matchmaking and playing, but excludes pauses.
                     let _active = ActiveBot::new(active);
-                    play_game(&mut connection, username).await?;
+                    play_game(&mut connection, username, &mut bot).await?;
                 }
                 completed.fetch_add(1, Ordering::Relaxed);
                 random_wait().await;
@@ -167,6 +173,9 @@ async fn main() -> Result<()> {
             "N must be greater than zero",
         ));
     }
+    // Read config.json once before timing the workload, then clone the bot's
+    // in-memory state. start_game resets each bot using the server's game seed.
+    let bot_template = MultiRandomBot::new(Path::new(""));
     let started = Instant::now();
     let deadline = started + Duration::from_secs(args.duration);
     let completed = Arc::new(AtomicUsize::new(0));
@@ -195,10 +204,11 @@ async fn main() -> Result<()> {
         let completed = completed.clone();
         let failed = failed.clone();
         let active = active.clone();
+        let bot = bot_template.clone();
         tasks.spawn(async move {
             let _ = timeout_at(
                 deadline,
-                run_client(&server, &username, &completed, &failed, &active),
+                run_client(&server, &username, &completed, &failed, &active, bot),
             )
             .await;
         });

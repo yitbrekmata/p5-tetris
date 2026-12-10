@@ -108,7 +108,9 @@ impl Server{
         let leaderboard_tx_1 = leaderboard_tx.clone();
         let leaderboard_file = config.leaderboard_file.clone();
         thread::spawn(move ||{
-            let _ = Self::leaderboard_manager(leaderboard_rx, leaderboard, leaderboard_file);
+            if let Err(error) = Self::leaderboard_manager(leaderboard_rx, leaderboard, leaderboard_file) {
+                eprintln!("leaderboard manager stopped: {error}");
+            }
         });
 
         thread::spawn(move ||{
@@ -144,7 +146,32 @@ impl Server{
 
     // listens on rx for commands to update the state of the server (match make, leaderboard)
     pub fn leaderboard_manager(rx: Receiver<ServerCmd>, mut leaderboard: Leaderboard, leaderboard_file: PathBuf) -> io::Result<()> {
-        while let Ok(cmd) = rx.recv() {
+        let save_interval = Duration::from_secs(10);
+        let mut next_save = Instant::now() + save_interval;
+        let mut dirty = false;
+
+        loop {
+            // Check the deadline even when commands keep arriving continuously.
+            if Instant::now() >= next_save {
+                if dirty {
+                    match save_leaderboard(&leaderboard, &leaderboard_file, "snapshot") {
+                        Ok(()) => dirty = false,
+                        Err(error) => eprintln!("could not save leaderboard; will retry: {error}"),
+                    }
+                }
+                next_save = Instant::now() + save_interval;
+            }
+
+            let cmd = match rx.recv_timeout(next_save.saturating_duration_since(Instant::now())) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    if dirty {
+                        save_leaderboard(&leaderboard, &leaderboard_file, "snapshot")?;
+                    }
+                    return Ok(());
+                }
+            };
             match cmd {
                 ServerCmd::GetLeaderboard(tx) => {
                     let text = leaderboard_text(&leaderboard);
@@ -163,21 +190,17 @@ impl Server{
                         result.win,
                     );
 
-                    let saved = save_leaderboard(&leaderboard, &leaderboard_file, "");
-                    let _ = tx.send(saved);
+                    dirty = true;
+                    // Acknowledge the in-memory update; persistence is batched.
+                    let _ = tx.send(Ok(()));
                 }
 
                 ServerCmd::Register(username, tx) => {
                     let response = register(&mut leaderboard, &username); 
                     
                     if response == "OK"{
-                        if let Err(error) = save_leaderboard(&leaderboard, &leaderboard_file, "tmp") {
-                            leaderboard.remove(&username);
-                            eprintln!("could not save new registration: {error}");
-                            let _ = tx.send(ClientCmd::Err);
-                        } else {
-                            let _ = tx.send(ClientCmd::OK);
-                        }
+                        dirty = true;
+                        let _ = tx.send(ClientCmd::OK);
                     }
                     else if response == "ERR"{
                         let _ = tx.send(ClientCmd::Err);
@@ -188,7 +211,6 @@ impl Server{
             }
         }
 
-        Ok(())
     }
 
     // maintains connection between a single client. sends one-shot messages to matchmaker and leaderboard managers. 
@@ -511,7 +533,7 @@ impl Server{
         let player_one_msg = outcome_for(result.win, 0);
         let player_two_msg = outcome_for(result.win, 1);
 
-        // Send to leaderboard, recieve ack
+        // Wait for the in-memory leaderboard update, not the periodic disk save.
         let (ack_tx, ack_rx) = channel();
         if leaderboard_tx.send(ServerCmd::UpdateLeaderboard(result, ack_tx)).is_err(){
             eprintln!("leaderboard manager disconnected");
@@ -519,7 +541,7 @@ impl Server{
         else{
             match ack_rx.recv(){
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => eprintln!("could not save game result: {error}"),
+                Ok(Err(error)) => eprintln!("could not update leaderboard: {error}"),
                 Err(error) => eprintln!("leaderboard acknowledgement failed: {error}"),
             }
         }
