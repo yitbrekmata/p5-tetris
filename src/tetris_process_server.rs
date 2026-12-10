@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::io;
 use std::io::{BufReader, BufWriter, Error, ErrorKind};
 use std::net::{TcpListener, TcpStream};
@@ -20,9 +21,10 @@ const GAME_PORT_ENV: &str = "TETRIS_GAME_PORT";
 // "{server start time}-{game number}", names the trace / tick stats files (same as the async server)
 const GAME_ID_ENV: &str = "TETRIS_GAME_ID";
 const GAME_SEED_ENV: &str = "TETRIS_GAME_SEED";
-const LEADERBOARD_FILE: &str = "leaderboard.json";
 
 pub struct ProcessServerConfig{
+    pub silent: bool,
+    pub leaderboard_file: PathBuf,
     pub port: u16,
     pub resources: String,
     pub trace_dir: Option<String>,
@@ -71,7 +73,7 @@ struct Lobby{
     start_time: u64,
     game_count: usize,
     config: ProcessServerConfig,
-    seed: [u8; 16],
+    seed: u64,
 }
 
 // Architecture:
@@ -101,6 +103,11 @@ impl Server {
         }
 
         let game_config = crate::parser::fetch_game_config(&config.resources)?;
+        if let Some(parent) = config.leaderboard_file.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
         let server_addr = format!("0.0.0.0:{}", config.port);
         let listener = TcpListener::bind(&server_addr)?;
         listener.set_nonblocking(true)?;
@@ -116,16 +123,18 @@ impl Server {
         let mut clients: HashMap<usize, ClientConnection> = HashMap::new();
         let mut games: HashMap<usize, GameProcess> = HashMap::new();
         let mut lobby = Lobby{
-            players: load_leaderboard(), // get the old leaderboard back (empty if there isn't one yet)
+            players: load_leaderboard(&config.leaderboard_file), // get the old leaderboard back (empty if there isn't one yet)
             busy: HashSet::new(),
             waiting: None,
             next_id: 0,
             start_time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
             game_count: 0,
             config,
-            seed: game_config.board.random_seed,
+            seed: crate::server_common::config_seed(game_config.board.random_seed),
         };
-        println!("multi-process server listening on {server_addr}");
+        if !lobby.config.silent {
+            println!("multi-process server listening on {server_addr}");
+        }
 
         loop {
             Self::accept_clients(&listener, &mut clients, &mut lobby);
@@ -169,7 +178,7 @@ impl Server {
                         break;
                     }
                 }
-                match parse_server_tcp(&mut client.reader) {
+                match parse_server_tcp(&mut client.reader, lobby.config.silent) {
                     Ok(cmd) => Self::handle_client_cmd(id, cmd, clients, games, lobby),
                     // EOF or socket error: the client is gone
                     Err(_) => {
@@ -251,10 +260,14 @@ impl Server {
                     return;
                 }
                 // save right away so a new bot survives a restart (same as async)
-                save_leaderboard(&lobby.players);
+                save_leaderboard(&lobby.players, &lobby.config.leaderboard_file);
                 Self::send_to(clients, id, ClientCmd::OK);
             }
-            NetworkCmd::Ignore => {}
+            NetworkCmd::Ignore => {
+                if !matches!(clients.get(&id).map(|c| c.state), Some(ClientState::InGame(_, _))) {
+                    Self::send_to(clients, id, ClientCmd::Err);
+                }
+            }
         }
     }
 
@@ -296,7 +309,7 @@ impl Server {
     }
 
     // re-launches this executable as a game process and waits for it to connect back
-    fn spawn_game_process(game_name: &str, config: &ProcessServerConfig, seed: [u8; 16]) -> io::Result<(Child, BufReader<TcpStream>, BufWriter<TcpStream>)> {
+    fn spawn_game_process(game_name: &str, config: &ProcessServerConfig, seed: u64) -> io::Result<(Child, BufReader<TcpStream>, BufWriter<TcpStream>)> {
         // port 0 = let the OS pick a free port. One listener per game, so games can't mix up connections.
         let control = TcpListener::bind("127.0.0.1:0")?;
         let port = control.local_addr()?.port();
@@ -317,6 +330,9 @@ impl Server {
         }
         if let Some(dir) = &config.tick_stats{
             command.arg("--tick-stats").arg(dir);
+        }
+        if config.silent {
+            command.arg("--silent");
         }
         let mut child = command.spawn()?;
 
@@ -409,7 +425,7 @@ impl Server {
             let [name_one, name_two] = &game.usernames;
             if let Some(result) = &result {
                 update_elo(&mut lobby.players, name_one, name_two, result.win);
-                save_leaderboard(&lobby.players);
+                save_leaderboard(&lobby.players, &lobby.config.leaderboard_file);
             }
             lobby.busy.remove(name_one);
             lobby.busy.remove(name_two);
@@ -439,12 +455,13 @@ impl Server {
 
         let mut frame: usize = 0;
         let seed_text = env::var(GAME_SEED_ENV).map_err(io::Error::other)?;
+        let wire_seed: u64 = seed_text.parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         let seed = parse_seed(&seed_text)?;
         let mut engines = [
             GameEngine::new_with_seed(&config.resources, seed),
             GameEngine::new_with_seed(&config.resources, seed),
         ];
-        let mut pending: [VecDeque<Move>; 2] = [VecDeque::new(), VecDeque::new()];
+        let mut pending: [Option<Move>; 2] = [None, None];
         let mut left = [false, false]; // set when the parent says that player disconnected
         let mut traces = [String::new(), String::new()]; // every applied move, for the trace file
         let mut tick_times: Vec<Instant> = Vec::new(); // kept in memory, only written at the end
@@ -465,7 +482,11 @@ impl Server {
                 match (command, player) {
                     (Some("INPUT"), Some(player)) => {
                         if let Some(action) = tokens.next().and_then(|s| s.parse::<Move>().ok()) {
-                            pending[player].push_back(action);
+                            // Like the thread server's capacity-one channel, keep the first
+                            // input and discard extras until the tick empties the slot.
+                            if pending[player].is_none() {
+                                pending[player] = Some(action);
+                            }
                         }
                     }
                     (Some("LEFT"), Some(player)) => left[player] = true,
@@ -482,8 +503,8 @@ impl Server {
             }
 
             // one input per player per frame, like try_recv in the thread server
-            let player_one_move = pending[0].pop_front().unwrap_or(Move::E);
-            let player_two_move = pending[1].pop_front().unwrap_or(Move::E);
+            let player_one_move = pending[0].take().unwrap_or(Move::E);
+            let player_two_move = pending[1].take().unwrap_or(Move::E);
 
             if config.tick_stats.is_some(){
                 tick_times.push(tick_time);
@@ -510,10 +531,10 @@ impl Server {
             thread::sleep(next_tick.saturating_duration_since(Instant::now()));
         };
 
-        // same trace / tick stats files as the async server (line 1 = player one's moves, line 2 = player two's)
+        // Trace: wire seed, player zero's applied moves, player one's applied moves.
         if let Some(dir) = &config.trace_dir{
             let path = format!("{}/{}.txt", dir, game_id);
-            if let Err(error) = fs::write(path, trace_text(&traces[0], &traces[1])){
+            if let Err(error) = fs::write(path, trace_text(wire_seed, &traces[0], &traces[1])){
                 eprintln!("could not save game trace: {error}");
             }
         }
@@ -531,19 +552,19 @@ impl Server {
 }
 
 // reads the leaderboard back from disk, empty if there's no file yet (same as the async server)
-fn load_leaderboard() -> HashMap<String, PlayerStats> {
-    fs::read_to_string(LEADERBOARD_FILE)
+fn load_leaderboard(path: &Path) -> HashMap<String, PlayerStats> {
+    fs::read_to_string(path)
         .ok()
         .and_then(|text| deserialize_leaderboard(&text).ok())
         .unwrap_or_default()
 }
 
 // write to a temp file, then rename over the real one so a crash can't leave a half written file
-fn save_leaderboard(players: &HashMap<String, PlayerStats>) {
+fn save_leaderboard(players: &HashMap<String, PlayerStats>, path: &Path) {
     let Ok(json) = serialize_leaderboard(players) else { return };
-    let temp_path = format!("{}.process.tmp", LEADERBOARD_FILE);
+    let temp_path = path.with_extension("json.process.tmp");
     if fs::write(&temp_path, json).is_ok() {
-        let _ = fs::rename(&temp_path, LEADERBOARD_FILE);
+        let _ = fs::rename(&temp_path, path);
     }
 }
 

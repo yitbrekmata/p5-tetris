@@ -14,10 +14,12 @@ use crate::server_common::{ClientCmd, NetworkCmd, Leaderboard, send_line, parse_
     register, update_elo, leaderboard_text, format_client_cmd, outcome_for,
     tick_stats_text, trace_text, serialize_leaderboard, deserialize_leaderboard};
 
-const LEADERBOARD_FILE: &str = "thread/leaderboard.json";
+use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
 pub struct ThreadServerConfig{
+    pub silent: bool,
+    pub leaderboard_file: PathBuf,
     pub port: u16,
     pub resources: String,
     pub trace_dir: Option<String>,
@@ -85,11 +87,12 @@ impl Server{
     // each client has a channel to send the main server requests to update the leaderboard 
     // and add a client to the queue for matchmaking. 
     pub fn main_server(config: ThreadServerConfig) -> io::Result<()> {
+        let silent = config.silent;
         if config.max_game_ticks == 0{
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "max-game-ticks must be greater than zero"));
         }
-        let leaderboard = load_leaderboard(LEADERBOARD_FILE)?;
-        save_leaderboard(&leaderboard, LEADERBOARD_FILE, "startup")?;
+        let leaderboard = load_leaderboard(&config.leaderboard_file)?;
+        save_leaderboard(&leaderboard, &config.leaderboard_file, "startup")?;
         crate::parser::fetch_game_config(&config.resources)?;
         if let Some(dir) = &config.trace_dir{
             std::fs::create_dir_all(dir)?;
@@ -103,8 +106,9 @@ impl Server{
         let (matchmaker_tx, matchmaker_rx) = channel(); 
 
         let leaderboard_tx_1 = leaderboard_tx.clone();
+        let leaderboard_file = config.leaderboard_file.clone();
         thread::spawn(move ||{
-            let _ = Self::leaderboard_manager(leaderboard_rx, leaderboard);
+            let _ = Self::leaderboard_manager(leaderboard_rx, leaderboard, leaderboard_file);
         });
 
         thread::spawn(move ||{
@@ -129,7 +133,7 @@ impl Server{
             let client_state_writer = client_state.clone(); 
 
             thread::spawn(move ||{
-                Self::client_reader(reader_connection, tx_writer, matchmaker_tx, leaderboard_tx, client_state_reader); 
+                Self::client_reader(reader_connection, tx_writer, matchmaker_tx, leaderboard_tx, client_state_reader, silent);
             });
             
             thread::spawn(move ||{
@@ -139,7 +143,7 @@ impl Server{
     }
 
     // listens on rx for commands to update the state of the server (match make, leaderboard)
-    pub fn leaderboard_manager(rx: Receiver<ServerCmd>, mut leaderboard: Leaderboard) -> io::Result<()> {
+    pub fn leaderboard_manager(rx: Receiver<ServerCmd>, mut leaderboard: Leaderboard, leaderboard_file: PathBuf) -> io::Result<()> {
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 ServerCmd::GetLeaderboard(tx) => {
@@ -159,7 +163,7 @@ impl Server{
                         result.win,
                     );
 
-                    let saved = save_leaderboard(&leaderboard, LEADERBOARD_FILE, "");
+                    let saved = save_leaderboard(&leaderboard, &leaderboard_file, "");
                     let _ = tx.send(saved);
                 }
 
@@ -167,7 +171,7 @@ impl Server{
                     let response = register(&mut leaderboard, &username); 
                     
                     if response == "OK"{
-                        if let Err(error) = save_leaderboard(&leaderboard, LEADERBOARD_FILE, "tmp") {
+                        if let Err(error) = save_leaderboard(&leaderboard, &leaderboard_file, "tmp") {
                             leaderboard.remove(&username);
                             eprintln!("could not save new registration: {error}");
                             let _ = tx.send(ClientCmd::Err);
@@ -188,13 +192,13 @@ impl Server{
     }
 
     // maintains connection between a single client. sends one-shot messages to matchmaker and leaderboard managers. 
-    pub fn client_reader(reader_connection: TcpStream, tx_writer: Sender<ClientCmd>, tx_match: Sender<ServerCmd>, tx_leaderboard: Sender<ServerCmd>, client_state: Arc<Mutex<ClientState>>) -> io::Result<()>{
+    pub fn client_reader(reader_connection: TcpStream, tx_writer: Sender<ClientCmd>, tx_match: Sender<ServerCmd>, tx_leaderboard: Sender<ServerCmd>, client_state: Arc<Mutex<ClientState>>, silent: bool) -> io::Result<()>{
         
         let mut reader = BufReader::new(reader_connection); 
         let mut tx_game : Option<SyncSender<ServerCmd>> = None; 
 
         loop{
-            let cmd = parse_server_tcp(&mut reader);
+            let cmd = parse_server_tcp(&mut reader, silent);
 
             let cmd = match cmd{
                 Ok(cmd) => cmd, 
@@ -234,7 +238,11 @@ impl Server{
                 NetworkCmd::Register(username) => {
                     tx_leaderboard.send(ServerCmd::Register(username, tx_writer.clone()));
                 }
-                NetworkCmd::Ignore => {}
+                NetworkCmd::Ignore => {
+                    if !matches!(&*client_state.lock().unwrap(), ClientState::InGame) {
+                        let _ = tx_writer.send(ClientCmd::Err);
+                    }
+                }
             }
 
         }
@@ -399,10 +407,11 @@ impl Server{
     pub fn simulate_game(player_one: ClientConnection, player_two: ClientConnection, leaderboard_tx: Sender<ServerCmd>, config: ThreadServerConfig, game_id: String) -> io::Result<()>{
         let mut frame: usize = 0; 
         let game_config = crate::parser::fetch_game_config(&config.resources)?;
-        let seed = game_config.board.random_seed;
+        let seed = crate::server_common::config_seed(game_config.board.random_seed);
+        let rng_seed = crate::server_common::expand_seed(seed);
         let mut engines = [
-            GameEngine::new_with_seed(&config.resources, seed),
-            GameEngine::new_with_seed(&config.resources, seed),
+            GameEngine::new_with_seed(&config.resources, rng_seed),
+            GameEngine::new_with_seed(&config.resources, rng_seed),
         ];
         let mut player_one_trace = String::new();
         let mut player_two_trace = String::new();
@@ -516,7 +525,7 @@ impl Server{
         }
 
         if let Some(dir) = &config.trace_dir{
-            if let Err(error) = write_trace(dir, &game_id, &player_one_trace, &player_two_trace){
+            if let Err(error) = write_trace(dir, &game_id, seed, &player_one_trace, &player_two_trace){
                 eprintln!("could not save game trace: {error}");
             }
         }
@@ -545,7 +554,7 @@ impl Server{
     } 
 }
 
-fn load_leaderboard(path: &str) -> io::Result<Leaderboard> {
+fn load_leaderboard(path: &Path) -> io::Result<Leaderboard> {
     let file_contents = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
@@ -555,10 +564,10 @@ fn load_leaderboard(path: &str) -> io::Result<Leaderboard> {
     deserialize_leaderboard(&file_contents)
 }
 
-fn write_trace(dir: &str, game_id: &str, player_one: &str, player_two: &str) -> io::Result<()>{
+fn write_trace(dir: &str, game_id: &str, seed: u64, player_one: &str, player_two: &str) -> io::Result<()>{
     let path = std::path::Path::new(dir).join(format!("{}.txt", game_id));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(trace_text(player_one, player_two).as_bytes())
+    file.write_all(trace_text(seed, player_one, player_two).as_bytes())
 }
 
 fn write_tick_stats(dir: &str, game_id: &str, tick_times: &[Instant], tick_duration: Duration) -> io::Result<()>{
@@ -569,7 +578,7 @@ fn write_tick_stats(dir: &str, game_id: &str, tick_times: &[Instant], tick_durat
     file.write_all(text.as_bytes())
 }
 
-fn save_leaderboard(players: &Leaderboard, path: &str, temp_name: &str) -> io::Result<()> {
+fn save_leaderboard(players: &Leaderboard, path: &Path, temp_name: &str) -> io::Result<()> {
     let json = serialize_leaderboard(players)?;
 
     if let Some(parent) = std::path::Path::new(path).parent() {
@@ -578,7 +587,7 @@ fn save_leaderboard(players: &Leaderboard, path: &str, temp_name: &str) -> io::R
         }
     }
 
-    let temp_path = format!("{}.{}.tmp", path, temp_name);
+    let temp_path = path.with_extension(format!("json.{}.tmp", temp_name));
 
     std::fs::write(&temp_path, json)?;
     std::fs::rename(&temp_path, path)

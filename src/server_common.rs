@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, BufWriter, Error, ErrorKind, Write};
 use std::net::TcpStream;
 use std::collections::HashMap;
 use serde::{Serialize, Deserialize};
+use rand::SeedableRng;
 use std::time::{Duration, Instant};
 
 use crate::game_engine::Move;
@@ -16,7 +17,7 @@ const ELO_K: f64 = 32.0;
 #[derive(Clone)]
 pub enum ClientCmd{
     Gameover(String),
-    Gamestarted(u8, [u8; 16]),
+    Gamestarted(u8, u64),
     Queueing,
     Frame(usize, Move, Move),
     Leaderboard(String),
@@ -55,13 +56,26 @@ pub struct GameConnection<'a>{
     pub connection: &'a mut BufReader<TcpStream>
 }
 
-pub fn format_seed(seed: [u8; 16]) -> String{
-    u128::from_le_bytes(seed).to_string()
+// Select a wire seed from the existing sixteen-byte resource configuration.
+pub fn config_seed(seed: [u8; 16]) -> u64{
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&seed[..8]);
+    u64::from_le_bytes(bytes)
+}
+
+pub fn format_seed(seed: u64) -> String{
+    seed.to_string()
+}
+
+// Preserve exactly the state produced by Xoshiro's seed_from_u64 override.
+// Existing game and bot interfaces accept the equivalent sixteen-byte seed.
+pub fn expand_seed(seed: u64) -> [u8; 16]{
+    crate::randomizer::RngAlgorithm::seed_from_u64(seed).state()
 }
 
 pub fn parse_seed(text: &str) -> io::Result<[u8; 16]>{
-    let seed: u128 = text.parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-    Ok(seed.to_le_bytes())
+    let seed: u64 = text.parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    Ok(expand_seed(seed))
 }
 
 // reads a single line from the connection
@@ -86,9 +100,11 @@ pub fn send_line(connection: &mut BufWriter<TcpStream>, message: &str) -> io::Re
 // reads TCP connection by a single line and returns the appropriate network command a server can recieve.
 // if there is some malformed input the method returns an Ignore enum for the server to handle
 
-pub fn parse_server_tcp(connection: &mut BufReader<TcpStream>) -> io::Result<NetworkCmd>{
+pub fn parse_server_tcp(connection: &mut BufReader<TcpStream>, silent: bool) -> io::Result<NetworkCmd>{
     let line = read_line(connection)?;
-    println!("{}", line);
+    if !silent {
+        println!("{}", line);
+    }
     Ok(parse_client_command(&line))
 }
 
@@ -118,7 +134,7 @@ pub fn leaderboard_text(players: &Leaderboard) -> String{
         let name = &rows[i].0;
         let stats =  &rows[i].1;
         let rank = i + 1;
-        let elo = stats.elo.round() as i64;
+        let elo = format!("{:.3}", stats.elo);
         text += &format!( "\n{} {} {} {} {} {}", rank, name, elo, stats.wins, stats.losses, stats.draws);
     }
     return text;
@@ -186,7 +202,7 @@ pub fn update_elo(players: &mut Leaderboard, p1_name: &str, p2_name: &str, winne
 }
 
 pub fn register(state: &mut Leaderboard, username: &str) -> String{
-    if username.len() == 0 || username.len() > 32 || !username.is_ascii(){ // check for legnth, ascii chars
+    if username.trim().is_empty() || username.len() > 32 || !username.is_ascii(){
         return "ERR".to_string();
     }
     if state.contains_key(username){ 
@@ -218,36 +234,18 @@ pub fn outcome_for(win: i8, player: usize) -> String {
 }
 
 pub fn parse_client_command(line: &str) -> NetworkCmd{
-    let mut tokens = line.split_whitespace();
-
-    match tokens.next() {
-        Some("INPUT") => {
-            match tokens.next().and_then(|s| s.parse().ok()) {
-                Some(action) => NetworkCmd::Input(action),
-                None => NetworkCmd::Ignore,
-            }
-        }
-
-        Some("MATCHMAKE") => {
-            match tokens.next() {
-                Some(username) => {
-                    NetworkCmd::Matchmake(username.to_string())
-                }
-                None => NetworkCmd::Ignore,
-            }
-        }
-
-        Some("LEADERBOARD") => NetworkCmd::Leaderboard,
-
-        Some("REGISTER") => {
-            match tokens.next(){
-                Some(username) => {
-                    NetworkCmd::Register(username.to_string())
-                }
-                None => NetworkCmd::Ignore,
-            }
-        }
-
+    if !line.is_ascii() {
+        return NetworkCmd::Ignore;
+    }
+    let (command, argument) = line.split_once(' ').unwrap_or((line, ""));
+    match command {
+        "INPUT" => match argument.parse() {
+            Ok(action) => NetworkCmd::Input(action),
+            Err(_) => NetworkCmd::Ignore,
+        },
+        "MATCHMAKE" if !argument.trim().is_empty() => NetworkCmd::Matchmake(argument.to_string()),
+        "REGISTER" if !argument.trim().is_empty() => NetworkCmd::Register(argument.to_string()),
+        "LEADERBOARD" if argument.is_empty() => NetworkCmd::Leaderboard,
         _ => NetworkCmd::Ignore,
     }
 }
@@ -264,8 +262,8 @@ pub fn tick_stats_text(tick_times: &[Instant], tick_duration: Duration) -> Strin
     text
 }
 
-pub fn trace_text(player_one: &str, player_two: &str) -> String{
-    format!("{}\n{}\n", player_one, player_two)
+pub fn trace_text(seed: u64, player_one: &str, player_two: &str) -> String{
+    format!("{}\n{}\n{}\n", seed, player_one, player_two)
 }
 
 pub fn serialize_leaderboard(players: &Leaderboard) -> io::Result<String>{

@@ -1,130 +1,232 @@
-// Spawns a bunch of bots that each connect to the server, matchmake, and play one game.
-use p5_tetris::bot::{MultiPlayerBot, MultiTreeSearchBot, MultiRandomBot, TreeSearchBotType};
-use p5_tetris::tetris_client::Client;
-use std::io::{Error, Result};
-use std::result::Result::Err;
+// Repeatedly matchmake a population of bots until the workload deadline.
+use clap::Parser;
+use p5_tetris::bot::{MultiPlayerBot, MultiRandomBot, TetrisAction};
+use p5_tetris::server_common::parse_seed;
+use rand::RngExt;
+use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::task::JoinSet;
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout_at};
 
-const SERVER_ADDR: &str = "127.0.0.1:8080";
-// Total number of bots to run.
-const NUM_CLIENTS: usize = 10_000;
-// Maximum number of clients actively running at once.
-const MAX_CONCURRENT_CLIENTS: usize = 200;
+// Keep the count correct on game errors and when the deadline cancels a bot.
+struct ActiveBot<'a>(&'a AtomicUsize);
 
+impl<'a> ActiveBot<'a> {
+    fn new(active: &'a AtomicUsize) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        Self(active)
+    }
+}
 
-/// One client's whole life: register -> matchmake -> play
-fn run_client<B: MultiPlayerBot>(username: String, bot: B) -> Result<()> {
-    println!("{username}: registering");
+impl Drop for ActiveBot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
-    let mut client = Client::register(SERVER_ADDR, &username)?;
+#[derive(Parser)]
+#[command(name = "load-generator")]
+struct Args {
+    #[arg(value_name = "N")]
+    n: usize,
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    server: String,
+    /// Duration in seconds; active connections close at the deadline.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+    duration: u64,
+}
 
-    println!("{username}: matchmaking");
+async fn send(connection: &mut BufReader<TcpStream>, message: &str) -> Result<()> {
+    connection.get_mut().write_all(message.as_bytes()).await?;
+    connection.get_mut().write_all(b"\n").await
+}
 
-    let connection = client.matchmake()?;
+async fn receive(connection: &mut BufReader<TcpStream>) -> Result<String> {
+    let mut line = String::new();
+    if connection.read_line(&mut line).await? == 0 {
+        return Err(Error::new(ErrorKind::UnexpectedEof, "Server disconnected"));
+    }
+    Ok(line.trim_end().to_string())
+}
 
-    println!("{username}: starting game");
+fn protocol_error(stage: &str, response: &str) -> Error {
+    Error::new(
+        ErrorKind::InvalidData,
+        format!("Unexpected server response during {stage}: {response:?}"),
+    )
+}
 
-    connection.play(bot)?;
+// Async sockets allow cancellation even while waiting indefinitely for a match.
+async fn play_game(connection: &mut BufReader<TcpStream>, username: &str) -> Result<()> {
+    send(connection, &format!("MATCHMAKE {username}")).await?;
+    let mut bot = MultiRandomBot::new(Path::new(""));
+    loop {
+        let line = receive(connection).await?;
+        let invalid = || protocol_error("matchmaking", &line);
+        let mut tokens = line.split_whitespace();
+        match tokens.next() {
+            Some("QUEUING") => {}
+            Some("GAME_START") => {
+                let player_id = tokens
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?;
+                let seed = parse_seed(tokens.next().ok_or_else(invalid)?)?;
+                bot.start_game(player_id, seed);
+                break;
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    send(connection, &format!("INPUT {:?}", bot.get_move())).await?;
+    loop {
+        let line = receive(connection).await?;
+        let invalid = || protocol_error("gameplay", &line);
+        let mut tokens = line.split_whitespace();
+        match tokens.next() {
+            Some("FRAME") => {
+                let _frame: usize = tokens
+                    .next()
+                    .ok_or_else(invalid)?
+                    .parse()
+                    .map_err(|_| invalid())?;
+                let mut actions = [TetrisAction::E; 2];
+                for action in &mut actions {
+                    *action = tokens
+                        .next()
+                        .ok_or_else(invalid)?
+                        .parse()
+                        .map_err(|_| invalid())?;
+                }
+                bot.update_with(&actions);
+                send(connection, &format!("INPUT {:?}", bot.get_move())).await?;
+            }
+            Some("GAMEOVER") => return Ok(()),
+            _ => return Err(invalid()),
+        }
+    }
+}
 
-    println!("{username}: finished");
+async fn random_wait() {
+    // Independent uniform pauses between zero and one second.
+    let seconds = rand::rng().random_range(0.0..1.0);
+    sleep(Duration::from_secs_f64(seconds)).await;
+}
 
-    Ok(())
+async fn run_client(
+    server: &str,
+    username: &str,
+    completed: &AtomicUsize,
+    failed: &AtomicUsize,
+    active: &AtomicUsize,
+) {
+    random_wait().await;
+    let mut registered = false;
+    loop {
+        let result: Result<()> = async {
+            let mut connection = BufReader::new(TcpStream::connect(server).await?);
+            if !registered {
+                send(&mut connection, &format!("REGISTER {username}")).await?;
+                let response = receive(&mut connection).await?;
+                match response.as_str() {
+                    "OK" => registered = true,
+                    _ => return Err(protocol_error("registration", &response)),
+                }
+            }
+            loop {
+                {
+                    // Active includes matchmaking and playing, but excludes pauses.
+                    let _active = ActiveBot::new(active);
+                    play_game(&mut connection, username).await?;
+                }
+                completed.fetch_add(1, Ordering::Relaxed);
+                random_wait().await;
+            }
+        }
+        .await;
+        if let Err(error) = result {
+            failed.fetch_add(1, Ordering::Relaxed);
+            eprintln!("{username}: {error}; retrying");
+        }
+        random_wait().await;
+    }
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    if args.n == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "N must be greater than zero",
+        ));
+    }
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(args.duration);
+    let completed = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let sampled_active = active.clone();
+    let sampler = tokio::spawn(async move {
+        let mut samples = Vec::new();
+        // Sample halfway through each second, avoiding startup and shutdown boundaries.
+        let mut interval =
+            interval_at(started + Duration::from_millis(500), Duration::from_secs(1));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => break,
+                _ = interval.tick() => samples.push(sampled_active.load(Ordering::Relaxed)),
+            }
+        }
+        samples
+    });
     let mut tasks = JoinSet::new();
-
-    // Limits how many blocking clients can run simultaneously.
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
-
-    for i in 0..NUM_CLIENTS {
-        let semaphore = semaphore.clone();
-
+    for i in 0..args.n {
+        let server = args.server.clone();
+        let username = format!("load-bot-{i}");
+        let completed = completed.clone();
+        let failed = failed.clone();
+        let active = active.clone();
         tasks.spawn(async move {
-            // Wait until a client slot becomes available.
-            let permit = match semaphore.acquire_owned().await {
-                Ok(permit) => permit,
-                Err(e) => {
-                    return (i, Err(e.to_string()));
-                }
-            };
-
-            // Run the synchronous client on a blocking thread.
-            let result = tokio::task::spawn_blocking(move || {
-                let config = Path::new("");
-
-                // Mix of bot types.
-                match i % 9 {
-                // 0 => run_client(format!("good-{i}"), MultiTreeSearchBot::with_type(config, TreeSearchBotType::BasicGoodBot)),
-                // 1 => run_client(format!("deep-good-{i}"), MultiTreeSearchBot::with_type(config, TreeSearchBotType::DeepGoodBot)),
-                // 2 => run_client(format!("balance-{i}"), MultiTreeSearchBot::with_type(config, TreeSearchBotType::BasicAllRounder)),
-                // 3 => run_client(format!("deep-balance-{i}"), MultiTreeSearchBot::with_type(config, TreeSearchBotType::DeepAllRounder)),
-                // 4 => run_client(format!("tetris-{i}"), MultiTreeSearchBot::with_type(config, TreeSearchBotType::BasicLineHunter)),
-                // 5 => run_client(format!("deep-tetris-{i}"), MultiTreeSearchBot::with_type(config, TreeSearchBotType::DeepLineHunter)),
-                // 6 => run_client(format!("survivor-{i}"), MultiTreeSearchBot::with_type(config, TreeSearchBotType::BasicSurvivor)),
-                // 7 => run_client(format!("deep-survivor-{i}"), MultiTreeSearchBot::with_type(config, TreeSearchBotType::DeepSurvivor)),
-                // 8 => run_client(format!("bad-{i}"),  MultiRandomBot::new(config)),
-                    0..8 => run_client(format!("bad-{i}"),  MultiRandomBot::new(config)),
-                    _ => unreachable!(),
-                }
-            })
+            let _ = timeout_at(
+                deadline,
+                run_client(&server, &username, &completed, &failed, &active),
+            )
             .await;
-
-            // Release the client slot once execution finishes.
-            drop(permit);
-
-            let result = match result {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(e) => Err(format!("Task panicked: {e}")),
-            };
-
-            (i, result)
         });
     }
-
     println!(
-        "Started load generator: {} bots, {} concurrent clients",
-        NUM_CLIENTS,
-        MAX_CONCURRENT_CLIENTS
+        "Started load generator: {} bots for {} seconds",
+        args.n, args.duration
     );
-
-    let mut completed = 0;
-    let mut failed = 0;
-
-    while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok((i, Ok(()))) => {
-                completed += 1;
-            }
-
-            Ok((i, Err(e))) => {
-                failed += 1;
-                eprintln!("Client {i} failed: {e}");
-            }
-
-            Err(e) => {
-                failed += 1;
-                eprintln!("Task panicked: {e}");
-            }
-        }
-
-        if (completed + failed) % 100 == 0 {
-            println!( "Progress: {}/{} | Completed: {} | Failed: {}",
-                completed + failed,
-                NUM_CLIENTS,
-                completed,
-                failed
-            );
-        }
+    while let Some(result) = tasks.join_next().await {
+        result.map_err(Error::other)?;
     }
-
+    let samples = sampler.await.map_err(Error::other)?;
+    let average_active = if samples.is_empty() {
+        0.0
+    } else {
+        samples.iter().map(|&count| count as f64).sum::<f64>() / samples.len() as f64
+    };
     println!("========== LOAD TEST FINISHED ==========");
-    println!("Total bots: {}", NUM_CLIENTS);
-    println!("Completed: {}", completed);
-    println!("Failed: {}", failed);
+    println!("Total bots: {}", args.n);
+    println!("Completed games: {}", completed.load(Ordering::Relaxed));
+    println!("Failed attempts: {}", failed.load(Ordering::Relaxed));
+    println!(
+        "Average load: {:.2}/{} active bots ({:.2}%) across {} samples",
+        average_active,
+        args.n,
+        average_active / args.n as f64 * 100.0,
+        samples.len(),
+    );
+    println!("Connections still active at the deadline were closed.");
+    Ok(())
 }
