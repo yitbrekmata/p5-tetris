@@ -1,4 +1,4 @@
-use crate::game_board::GameBoard;
+use crate::game_board::{GameBoard, BotScoring};
 use crate::game_engine::{Move, KickTable, BoardConfig};
 use crate::piece::{Piece, RotationCmd};
 use crate::randomizer::RngAlgorithm;
@@ -69,6 +69,77 @@ pub enum CellState {
     Filled, Empty
 }
 
+/// Which flavor of tree-search bot to run. Each type picks its own cost function and search depth.
+/// To add a new bot: add a variant here, then add a match arm in `depth()` and `cost()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TreeSearchBotType {
+    BasicGoodBot,
+    DeepGoodBot,
+
+    BasicAllRounder,
+    DeepAllRounder,
+
+    BasicLineHunter,
+    DeepLineHunter,
+
+    BasicSurvivor,
+    DeepSurvivor,
+}
+
+/// The two search depths a bot can use
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SearchDepth {
+    Basic,
+    Deep,
+}
+
+impl SearchDepth {
+    fn value(self) -> usize {
+        match self {
+            SearchDepth::Basic => SEARCH_DEPTH_BASIC,
+            SearchDepth::Deep => SEARCH_DEPTH_DEEP,
+        }
+    }
+}
+
+impl TreeSearchBotType {
+    /// How deep this bot type searches (pick Basic or Deep per bot)
+    fn depth(self) -> usize {
+        let depth = match self {
+            TreeSearchBotType::BasicGoodBot => SearchDepth::Basic,
+            TreeSearchBotType::DeepGoodBot => SearchDepth::Deep,
+            
+            TreeSearchBotType::BasicAllRounder => SearchDepth::Basic,
+            TreeSearchBotType::DeepAllRounder => SearchDepth::Deep,
+
+            TreeSearchBotType::BasicLineHunter => SearchDepth::Basic,
+            TreeSearchBotType::DeepLineHunter => SearchDepth::Deep,
+
+            TreeSearchBotType::BasicSurvivor => SearchDepth::Basic,
+            TreeSearchBotType::DeepSurvivor => SearchDepth::Deep,
+        };
+        depth.value()
+    }
+
+    /// The cost function this bot type uses to score a board (lower = better)
+    fn cost(self, board: &GameBoard) -> i32 {
+        let scoring = match self {
+            TreeSearchBotType::BasicGoodBot => BotScoring::Classic,
+            TreeSearchBotType::DeepGoodBot => BotScoring::Classic,
+
+            TreeSearchBotType::BasicAllRounder => BotScoring::Balanced,
+            TreeSearchBotType::DeepAllRounder => BotScoring::Balanced,
+
+            TreeSearchBotType::BasicLineHunter => BotScoring::TetrisBuilder,
+            TreeSearchBotType::DeepLineHunter => BotScoring::TetrisBuilder,
+
+            TreeSearchBotType::BasicSurvivor => BotScoring::Survivor,
+            TreeSearchBotType::DeepSurvivor => BotScoring::Survivor,
+        };
+        board.cost(&scoring.weights())
+    }
+}
+
 pub struct BoardState {
     pub tetromino_row: usize,
     pub tetromino_col: usize,
@@ -128,7 +199,8 @@ fn drop_and_lock(mut board: GameBoard, mut move_sequence: Vec<Move>, next_piece:
 
 /// return a list of {board, move_sequences}, where the list contains every possible combination of rotation and posistion
 /// Only does rotations, slide/move, and harddrops. We don't do the realyl fancy moves (i.e a t-spin)
-fn placements(node: &Node, next_piece: &Piece, kicks: &KickTable, max_depth: usize) -> Vec<Node> {
+/// bot_type decides which cost function scores the leaf boards
+fn placements(node: &Node, next_piece: &Piece, kicks: &KickTable, max_depth: usize, bot_type: TreeSearchBotType) -> Vec<Node> {
     // Pop from work queue? 
     let mut results = Vec::new();
 
@@ -199,7 +271,7 @@ fn placements(node: &Node, next_piece: &Piece, kicks: &KickTable, max_depth: usi
 
         // only calc the score if the depth is what we want, no need to calculate it prematurely
         let score = if depth == max_depth { 
-            Some(board.cost()) 
+            Some(bot_type.cost(&board)) // cost function depends on the bot type
         } else { 
             None 
         };
@@ -210,7 +282,9 @@ fn placements(node: &Node, next_piece: &Piece, kicks: &KickTable, max_depth: usi
 }
 
 // search max_depth pieces ahead and returns the move_sequence to play 
-pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &KickTable, max_depth: usize, num_workers: usize) -> Option<Vec<Move>> {
+// max_depth and the cost function both come from bot_type
+pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &KickTable, bot_type: TreeSearchBotType, num_workers: usize) -> Option<Vec<Move>> {
+    let max_depth = bot_type.depth();
     
     // a priotity queue preotected by a mutex, lock makes sure only one thread can acesss at once
     let work_queue: Mutex<VecDeque<Node>> = Mutex::new(VecDeque::new());
@@ -267,7 +341,7 @@ pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &
 
                     // s2. make its children
                     let next_piece = &next_pieces_list[node.depth + 1];
-                    for child in placements(&node, next_piece, kicks, max_depth) {
+                    for child in placements(&node, next_piece, kicks, max_depth, bot_type) {
                         match child.score {
                             // 3a. check if the depth is enough, if it is, lets look at the score and see if it is better than best
                             Some(cur_score) => {
@@ -303,18 +377,21 @@ pub fn find_best_sequence(root: &GameBoard, next_pieces_list: &[Piece], kicks: &
     }
 }
 
-const SEARCH_DEPTH: usize = 2; // how many moves ahead to look
+const SEARCH_DEPTH_BASIC: usize = 2; // how many moves ahead to look for basic bot
+const SEARCH_DEPTH_DEEP: usize = 3;  // how many moves ahead to look for deep bot
 const NUM_WORKERS: usize = 4;  // number of threads
 
 pub struct TreeSearchBot {
     engine: GameEngine, // bot's own copy of the game, now includes board, randimbag, kicktable
     planned_keys: VecDeque<Move>, // keys to press for curpiece
+    bot_type: TreeSearchBotType,  // decides cost function + search depth
 }
 
 pub struct MultiTreeSearchBot {
     engines: Vec<GameEngine>,     // one copy of the game per player
     frame: usize,                 // used as the garbage block id
     planned_keys: VecDeque<Move>,
+    bot_type: TreeSearchBotType,  // decides cost function + search depth
 }
 
 pub struct MultiRandomBot { // bot that just does the random move....
@@ -370,19 +447,20 @@ fn to_action(move_cmd: Move) -> TetrisAction {
 
 /// Runs the tree search on `engine`'s current board and returns the keys to press
 /// for the current piece. Shared by the single-player and multiplayer bots.
-fn plan_for(engine: &GameEngine) -> VecDeque<Move> {
+fn plan_for(engine: &GameEngine, bot_type: TreeSearchBotType) -> VecDeque<Move> {
     let board = &engine.board;
+    let search_depth = bot_type.depth();
 
     // buildthe next_pieces_list: [current, next, next-next, ...]
     let mut next_pieces_list = vec![board.current_piece.clone()];
     let mut peek = engine.randomizer.clone(); // clone so peeking doesn't move the real one
-    for _ in 0..SEARCH_DEPTH {
+    for _ in 0..search_depth {
         peek.next();
         // Push the next piece ot the list at the spawnpoint
         next_pieces_list.push(Piece::new(peek.cur().clone(), Point(4, 20)));
     }
 
-    match find_best_sequence(board, &next_pieces_list, &engine.game_config.wall_kicks, SEARCH_DEPTH, NUM_WORKERS) {
+    match find_best_sequence(board, &next_pieces_list, &engine.game_config.wall_kicks, bot_type, NUM_WORKERS) {
         Some(keys) => keys.into_iter().collect(),
         None => VecDeque::from([Move::H]), // everything was invalid, everything hit the top, so just drop it cannot do anything else
     }
@@ -412,7 +490,27 @@ impl TreeSearchBot {
 
     /// Runs the search and saves the winning keys into planned_keys
     fn plan_upcoming_moves(&mut self) {
-        self.planned_keys = plan_for(&self.engine);
+        self.planned_keys = plan_for(&self.engine, self.bot_type);
+    }
+
+    /// Create a single-player bot of a specific type. `SinglePlayerBot::new` uses BasicGoodBot.
+    pub fn with_type(config: &Path, bot_type: TreeSearchBotType) -> Self {
+        let engine = GameEngine::new(config.to_str().unwrap());
+        let mut bot_to_return = TreeSearchBot { engine, planned_keys: VecDeque::new(), bot_type };
+        bot_to_return.plan_upcoming_moves();
+        bot_to_return
+    }
+}
+
+impl MultiTreeSearchBot {
+    /// Create a multiplayer bot of a specific type. `MultiPlayerBot::new` uses BasicGoodBot.
+    pub fn with_type(config: &Path, bot_type: TreeSearchBotType) -> Self {
+        let config = config.to_str().unwrap();
+        // engines[0] is the bots board, and enigine[1] is the enemies board
+        let engines = vec![GameEngine::new(config), GameEngine::new(config)];
+
+        let planned_keys: VecDeque<Move> = plan_for(&engines[0], bot_type); // plan the first piece right away
+        MultiTreeSearchBot { engines, frame: 0, planned_keys, bot_type }
     }
 }
 
@@ -435,12 +533,7 @@ impl MultiPlayerBot for MultiTreeSearchBot {
     // Convention: the bot is always player 0 (index 0 in p_actions). The harness passes
     // [my_action, opponent_action], swapping the order for the player-2 bot.
     fn new(config: &Path) -> Self {
-        let config = config.to_str().unwrap();
-        // engines[0] is the bots board, and enigine[1] is the enemies board
-        let engines = vec![GameEngine::new(config), GameEngine::new(config)];
-
-        let planned_keys: VecDeque<Move> = plan_for(&engines[0]); // plan the first piece right away
-        MultiTreeSearchBot { engines, frame: 0, planned_keys }
+        Self::with_type(config, TreeSearchBotType::BasicGoodBot)
     }
 
     // Runs every frame
@@ -479,7 +572,7 @@ impl MultiPlayerBot for MultiTreeSearchBot {
         // make a new plan, since a new piece showed up. Garbage only lands when a piece
         // locks, which is exactly when we replan, so the new plan sees any new garbage.
         if self.planned_keys.is_empty() && !self.engines[0].board.is_over {
-            self.planned_keys = plan_for(&self.engines[0]);
+            self.planned_keys = plan_for(&self.engines[0], self.bot_type);
         }
     }
 }
@@ -507,11 +600,7 @@ impl MultiPlayerBot for MultiRandomBot {
 
 impl SinglePlayerBot for TreeSearchBot {
     fn new(config: &Path) -> Self {
-        let engine = GameEngine::new(config.to_str().unwrap());
-        let mut bot_to_return = TreeSearchBot { engine, planned_keys: VecDeque::new() };
-        bot_to_return.plan_upcoming_moves();
-
-        return bot_to_return;
+        Self::with_type(config, TreeSearchBotType::BasicGoodBot)
     }
 
     // Runs every frame

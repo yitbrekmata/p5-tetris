@@ -1,6 +1,6 @@
 use p5_tetris::{game_board, parser}; 
 use p5_tetris::game_engine::{GameEngine, Move, advance_multiplayer_frame};
-use p5_tetris::bot::{MultiPlayerBot, MultiTreeSearchBot, MultiRandomBot, TetrisAction, to_move};
+use p5_tetris::bot::{MultiPlayerBot, MultiTreeSearchBot, MultiRandomBot, TetrisAction, TreeSearchBotType, to_move};
 use clap::Parser;
 use std::path::Path;
 use std::fs;
@@ -24,7 +24,18 @@ enum AnyBot {
 impl AnyBot {
     fn from_name(name: &str, config: &Path) -> AnyBot {
         match name {
-            "good-bot" => AnyBot::Good(MultiTreeSearchBot::new(config)),
+            "good-bot" => AnyBot::Good(MultiTreeSearchBot::with_type(config, TreeSearchBotType::BasicGoodBot)),
+            "deep-good-bot" => AnyBot::Good(MultiTreeSearchBot::with_type(config, TreeSearchBotType::DeepGoodBot)),
+
+            "balance-bot" => AnyBot::Good(MultiTreeSearchBot::with_type(config, TreeSearchBotType::BasicAllRounder)),
+            "deep-balance-bot" => AnyBot::Good(MultiTreeSearchBot::with_type(config, TreeSearchBotType::DeepAllRounder)),
+
+            "tetris-bot" => AnyBot::Good(MultiTreeSearchBot::with_type(config, TreeSearchBotType::BasicLineHunter)),
+            "deep-tetris-bot" => AnyBot::Good(MultiTreeSearchBot::with_type(config, TreeSearchBotType::DeepLineHunter)),
+
+            "survivor-bot" => AnyBot::Good(MultiTreeSearchBot::with_type(config, TreeSearchBotType::BasicSurvivor)),
+            "deep-survivor-bot" => AnyBot::Good(MultiTreeSearchBot::with_type(config, TreeSearchBotType::DeepSurvivor)),
+
             "bad-bot"  => AnyBot::Bad(MultiRandomBot::new(config)),
             _ => panic!("unknown bot: {name} (see --list-bots)"), // AnyBot::Good(MultiTreeSearchBot::new(config)) for the lols and see how far they make it
         }
@@ -88,6 +99,17 @@ fn main() {
     // print thie names
     if args.list_bots {
         println!("good-bot");
+        println!("deep-good-bot");
+        
+        println!("balance-bot");
+        println!("deep-balance-bot");
+
+        println!("tetris-bot");
+        println!("deep-tetris-bot");
+
+        println!("survivor-bot");
+        println!("deep-survivor-bot");
+
         println!("bad-bot");
     }
 

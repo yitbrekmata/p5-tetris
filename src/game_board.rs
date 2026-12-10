@@ -10,12 +10,100 @@ use rand::seq::SliceRandom;      // gives Vec the .shuffle() method
 use rand::{Rng, SeedableRng};           // gives from_seed() and the Seed type
 use rand_xoshiro::Xoshiro128PlusPlus;
 
-
-
 // Tunable weights for cost function
-const HOLE_WEIGHT: usize = 5;
-const FLATNESS_WEIGHT: usize = 1;
-const HEIGHT_WEIGHT: usize = 2;
+// const HOLE_WEIGHT: usize = 5;
+// const FLATNESS_WEIGHT: usize = 1;
+// const HEIGHT_WEIGHT: usize = 2;
+const DANGER_LINE: i32 = 12;
+const LINE_SCORE: [usize; 5] = [0, 1, 3, 5, 12]; // non linear points for clearing n lines
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotScoring {
+    Classic,
+    Balanced,
+    TetrisBuilder,
+    Survivor,
+}
+
+impl BotScoring {
+    pub fn weights(&self) -> Weights {
+        match self {
+            BotScoring::Classic => Weights::CLASSIC,
+            BotScoring::Balanced => Weights::BALANCED,
+            BotScoring::TetrisBuilder => Weights::TETRIS_BUILDER,
+            BotScoring::Survivor => Weights::SURVIVOR,
+        }
+    }
+}
+
+// NEW ADDITION
+/// The features struct contains a description of the current board state
+/// with the features important to scoring being listed in this struct
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Features {
+    pub max_height: i32,        // Height of the tallest column
+    pub agg_height: i32,        // Sum of column heights (best to see how the board is doing as a whole)
+    pub holes: i32,             // Number of empty cells
+    pub rows_with_holes: i32,   // Number of rows with holes, higher number means a more difficult situation we find ourselves in
+    pub bumpiness: i32,         // Sum of hieght differences, more bumby, means a more worse board
+    pub fill_needed: i32,       // fill needed, cells needed to raise every column (except deepest well) up to max_height
+    pub well_depth: i32,        // depth of lowest column compared to its shortest neighbor (capped at 4, anything more is just as good for a striaght block)
+    pub line_score: i32,        // Reward for the number of cleared lines as a result of a move. The score is non linear
+    pub danger: i32,            // How far max_height is above DANGER_LINE (0 when below it).
+}
+/// Where we store the weights for the bots
+/// Weights for each field
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Weights { 
+    pub max_height: i32, 
+    pub agg_height: i32, 
+    pub holes: i32,      
+    pub rows_with_holes: i32,  
+    pub bumpiness: i32,         
+    pub fill_needed: i32,       
+    pub well_depth: i32,        
+    pub line_score: i32,        
+    pub danger: i32,           
+}
+
+impl Weights {
+    pub fn score(&self, f: &Features) -> i32 {
+            f.max_height * self.max_height
+            + f.agg_height * self.agg_height
+            + f.holes * self.holes
+            + f.rows_with_holes * self.rows_with_holes
+            + f.bumpiness * self.bumpiness
+            + f.fill_needed * self.fill_needed
+            + f.well_depth * self.well_depth
+            + f.line_score * self.line_score
+            + f.danger * self.danger
+    }
+    // recall negative numbers are good
+
+    /// P5 `Good` bot.
+    pub const CLASSIC: Weights = Weights {
+        max_height: 2, agg_height: 0, holes: 5, rows_with_holes: 0, bumpiness: 0,
+        fill_needed: 1, well_depth: 0, line_score: 0, danger: 0,
+    };
+
+    /// All-rounder.
+    pub const BALANCED: Weights = Weights {
+        max_height: 2, agg_height: 1, holes: 8, rows_with_holes: 4, bumpiness: 2,
+        fill_needed: 0, well_depth: 0, line_score: -5, danger: 10,
+    };
+
+    /// Keeps a well open and holds out for Tetrises.
+    pub const TETRIS_BUILDER: Weights = Weights {
+        max_height: 1, agg_height: 1, holes: 10, rows_with_holes: 5, bumpiness: 3,
+        fill_needed: 1, well_depth: -6, line_score: -20, danger: 15,
+    };
+
+    /// Stays low and clears whatever it can.
+    pub const SURVIVOR: Weights = Weights {
+        max_height: 3, agg_height: 3, holes: 10, rows_with_holes: 5, bumpiness: 3,
+        fill_needed: 0, well_depth: 2, line_score: -10, danger: 20,
+    };
+}
 
 // Cut-off after push
 const CUT_OFF_AFTER_PUSH: usize = 20;
@@ -345,23 +433,22 @@ impl GameBoard {
         out
     }
 
-    /// LOWER = BETTER
-    /// Evaluates the current state of the board to a cost value that is 
-    /// the boards rating on how 'bad' the position is.
-    /// 
-    /// Returns the cost of the game board as an usize. 
-    /// Evaluates the current state of the board to a cost value that is
-    /// the board's rating on how 'bad' the position is.
-    /// lower is better; 0 is a perfect board.
-    ///
-    /// Returns the cost of the game board as an i32.
-    pub fn cost(&self) -> i32 {
+    // Returns a features struct which is just the description of the board at a given instance
+    pub fn features(&self) -> Features {
         let rows = self.game_matrix.len();
         let cols = self.game_matrix[0].len();
 
-        // Height of each column (0 = empty column) and count of covered holes.
+        let kept_lines: Vec<&Vec<u8>> = self.game_matrix
+                            .iter()
+                            .filter(|row| !row.iter().all(|c| *c == 1))
+                            .collect();
+        // The above gets the number of lines cleared after making a certain move
+        let n = rows - kept_lines.len();
+        let line_score =  LINE_SCORE[n.min(4)];
+        
         let mut heights = vec![0usize; cols];
         let mut holes = 0;
+        let mut row_has_hole = vec![false; rows];
 
         for col in 0..cols { // Iterate through columns at highest level, easier to keep track of blocks that are above us
             let mut seen_block = false;
@@ -374,12 +461,14 @@ impl GameBoard {
                 } else if seen_block {
                     // Empty cell with a block somewhere above it.
                     holes += 1; // Get the number of cells we got
+                    row_has_hole[row] = true;
                 }
             }
         }
 
         let max_height = heights.iter().max().unwrap(); 
-        // Now we have the number of holes in our board and we know how high the highest block is
+        let aggregate_height: usize = heights.iter().sum();
+        let rows_with_holes = row_has_hole.iter().filter(|&&row| row /* if this is true than that row has a hole */).count();
 
         // Find the index of the deepest well.
         // Recall, having one deep well isnt bad, because we can get an I piece that would slot in 
@@ -393,6 +482,17 @@ impl GameBoard {
             }
         }
 
+        // for the depth of the well
+        let left = if index_of_deepest_well == 0 { rows } else { heights[index_of_deepest_well - 1] };
+        let right = if index_of_deepest_well == cols - 1 { rows } else { heights[index_of_deepest_well + 1] };
+
+        let well_depth = ((right - min_height).min(left - min_height)).min(4);
+
+        let mut bumpiness = 0;
+        for col in 0..cols - 1 {
+            bumpiness += (heights[col] as i32 - heights[col + 1] as i32).abs();
+        }
+
         // Cells needed to bring every other column up to the tallest one. Excluding the deepest well as we 
         // can fill it with an I piece
         let mut fill_needed = 0;
@@ -402,12 +502,35 @@ impl GameBoard {
             }
         }
 
-        let cost = fill_needed * FLATNESS_WEIGHT
-            + holes * HOLE_WEIGHT
-            + max_height * HEIGHT_WEIGHT;
-
-        cost as i32
+        let max_height_as_i32 = *max_height as i32;
+        let danger = (max_height_as_i32 - DANGER_LINE).max(0) as i32;
+        Features {
+            max_height: max_height_as_i32,
+            agg_height: aggregate_height as i32,
+            holes: holes as i32,
+            rows_with_holes: rows_with_holes as i32,
+            bumpiness: bumpiness as i32,
+            fill_needed: fill_needed as i32,
+            well_depth: well_depth as i32,
+            line_score: line_score as i32,
+            danger,
+        }
+        
     }
+
+    /*
+     LOWER = BETTER (bots are differentiated based off of different scoring mechansims)
+     These cost functions evaluates the current state of the board to a cost value that is 
+     the boards rating on how 'bad' the position is.
+     */
+     
+    /// Returns the cost of the game board as an usize. 
+    /// Evaluates the current state of the board to a cost value that is
+    /// the board's rating on how 'bad' the position is.
+    /// lower is better; 0 is a perfect board.
+    ///
+    /// Returns the cost of the game board as an i32, this cost function is for the bot .
+    pub fn cost(&self, w: &Weights) -> i32 { w.score(&self.features()) }
 }
 
 
