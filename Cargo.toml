@@ -27,6 +27,3 @@ path = "src/bin/tetris_load_generator.rs"
 name = "tick-stats"
 path = "src/bin/tick_stats.rs"
 
-[[bin]]
-name = "winrate-stats"
-path = "src/bin/winrate_stats.rs"
