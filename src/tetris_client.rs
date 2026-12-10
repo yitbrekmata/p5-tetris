@@ -1,4 +1,4 @@
-use crate::common::{Leaderboard, GameConnection, GameResult};
+use crate::common::{Leaderboard, GameConnection, GameResult, parse_seed};
 use crate::bot::{MultiPlayerBot};
 use std::io;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -54,15 +54,16 @@ impl Client {
 
     loop{
         match message.next(){
-            Some("GAME_STARTED") => {
+            Some("GAME_START") => {
                 let player_id  = message.next().unwrap().parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?; 
-                let seed = message.next().unwrap().parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?; 
+                let seed_text = message.next().ok_or_else(|| Error::new(ErrorKind::InvalidData, "Missing seed"))?;
+                let seed = parse_seed(seed_text)?;
 
                 return Ok(
                     GameConnection { player_id: player_id, seed: seed, connection: &mut self.connection}
                 )
             }
-            Some("QUEUEING") => {
+            Some("QUEUING") => {
                 line = self.read_line()?; 
                 message = line.split_whitespace();
             }
@@ -90,8 +91,9 @@ impl Client {
 }
 
 impl<'a> GameConnection<'a> {
-  pub fn play<B: MultiPlayerBot>(mut self, mut bot: B) -> io::Result<GameResult>{
-    let mut result = GameResult{ticks: 0, win: -1};
+  pub fn play<B: MultiPlayerBot>(mut self, mut bot: B) -> io::Result<()>{
+    bot.start_game(self.player_id, self.seed);
+    // let mut result = GameResult{ticks: 0, win: -1};
 
     loop{
         let line = self.read_line()?;
@@ -104,7 +106,7 @@ impl<'a> GameConnection<'a> {
                 let frame_number: usize = tokens.next().unwrap().parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?; 
                 let p1_move = tokens.next().unwrap().parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?; 
                 let p2_move  = tokens.next().unwrap().parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-                result.ticks += 1; 
+                //result.ticks += 1; 
                 // read frame info
                 // pass to bot with update_with() 
                 bot.update_with(&[p1_move, p2_move]);
@@ -117,19 +119,19 @@ impl<'a> GameConnection<'a> {
             Some("GAMEOVER") => {
                 // change result to win/lose 
                 let outcome: String = tokens.next().unwrap().parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?; 
-                match &outcome[..]{
-                    "LOSS" => result.win = 0,
-                    "WIN" => result.win = 1, 
-                    "DRAW" => result.win = 2,
-                    _ => result.win = -1
-                }; 
+                // match &outcome[..]{
+                //     "LOSS" => result.win = 0,
+                //     "WIN" => result.win = 1, 
+                //     "DRAW" => result.win = 2,
+                //     _ => result.win = -1
+                // }; 
                 break; 
             }
             _ => return Err(Error::new(ErrorKind::InvalidData, "Invalid server protcol"))
         }
     }
     
-    Ok(result) 
+    Ok(()) 
   }
 
   // sends specified message to the server

@@ -8,7 +8,7 @@ use std::thread; // only used for thread::sleep, no threads are spawned
 use std::time::{Duration, Instant};
 
 use crate::game_engine::{self, GameEngine, Move};
-use crate::common::{read_line, send_line, parse_server_tcp};
+use crate::common::{read_line, send_line, parse_server_tcp, format_seed};
 pub use crate::common::{ClientCmd, NetworkCmd, Leaderboard, GameResult};
 
 // When this environment variable is set, main_server runs as a game child process instead of as
@@ -182,12 +182,13 @@ impl Server {
         *next_id += 1;
         games.insert(game_id, GameProcess{child, reader, writer, players: [player_one, player_two]});
 
+        let seed = crate::parser::fetch_board_config().random_seed;
         for (index, player) in [player_one, player_two].into_iter().enumerate() {
             if let Some(client) = clients.get_mut(&player) {
                 client.state = ClientState::InGame(game_id, index);
             }
             // same as the thread server
-            Self::send_to(clients, player, ClientCmd::Gamestarted(0, 0));
+            Self::send_to(clients, player, ClientCmd::Gamestarted(index as u8, seed));
         }
     }
 
@@ -318,7 +319,8 @@ impl Server {
         let (mut reader, mut writer) = split_stream(TcpStream::connect(("127.0.0.1", port))?)?;
 
         let mut frame: usize = 0;
-        let mut engines = [GameEngine::new(""), GameEngine::new("")];
+        let seed = crate::parser::fetch_board_config().random_seed;
+        let mut engines = [GameEngine::new_with_seed("", seed), GameEngine::new_with_seed("", seed)];
         let mut pending: [VecDeque<Move>; 2] = [VecDeque::new(), VecDeque::new()];
         let tick_duration = Duration::from_secs_f64(1.0 / 60.0);
         let mut next_tick = Instant::now();
@@ -393,9 +395,9 @@ fn split_stream(stream: TcpStream) -> io::Result<(BufReader<TcpStream>, BufWrite
 fn format_client_cmd(cmd: ClientCmd) -> String {
     match cmd {
         ClientCmd::Gameover(result) => format!("GAMEOVER {}", result),
-        ClientCmd::Gamestarted(frame, seed) => format!("GAME_STARTED {} {}", frame, seed),
+        ClientCmd::Gamestarted(frame, seed) => format!("GAME_START {} {}", frame, format_seed(seed)),
         ClientCmd::Frame(frame, p1, p2) => format!("FRAME {} {:?} {:?}", frame, p1, p2),
-        ClientCmd::Queueing => "QUEUEING".to_string(),
+        ClientCmd::Queueing => "QUEUING".to_string(),
         ClientCmd::Err => "ERR".to_string(),
         ClientCmd::OK => "OK".to_string(),
         ClientCmd::Leaderboard(board) => format!("LEADERBOARD {:?}", board),

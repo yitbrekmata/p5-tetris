@@ -103,6 +103,8 @@ pub trait MultiPlayerBot {
     /// Create a new bot given the path to the resources dir.
     fn new(config: &Path) -> Self;
 
+    fn start_game(&mut self, player_id: u8, seed: [u8; 16]);
+
     /// Gets an action to perform based on the board state. This should be called
     /// every frame.
     fn get_move(&self) -> TetrisAction;
@@ -313,6 +315,7 @@ pub struct TreeSearchBot {
 
 pub struct MultiTreeSearchBot {
     engines: Vec<GameEngine>,     // one copy of the game per player
+    player_id: usize,
     frame: usize,                 // used as the garbage block id
     planned_keys: VecDeque<Move>,
 }
@@ -432,15 +435,19 @@ impl MultiPlayerBot for MultiTreeSearchBot {
     // It never sees the real boards, only everyone's actions, so it replays them through
     // the same advance_multiplayer_frame the CLI uses to know what its board looks like.
     //
-    // Convention: the bot is always player 0 (index 0 in p_actions). The harness passes
-    // [my_action, opponent_action], swapping the order for the player-2 bot.
     fn new(config: &Path) -> Self {
         let config = config.to_str().unwrap();
-        // engines[0] is the bots board, and enigine[1] is the enemies board
         let engines = vec![GameEngine::new(config), GameEngine::new(config)];
 
         let planned_keys: VecDeque<Move> = plan_for(&engines[0]); // plan the first piece right away
-        MultiTreeSearchBot { engines, frame: 0, planned_keys }
+        MultiTreeSearchBot { engines, player_id: 0, frame: 0, planned_keys }
+    }
+
+    fn start_game(&mut self, player_id: u8, seed: [u8; 16]){
+        self.player_id = player_id as usize;
+        self.engines = vec![GameEngine::new_with_seed("", seed), GameEngine::new_with_seed("", seed)];
+        self.frame = 0;
+        self.planned_keys = plan_for(&self.engines[self.player_id]);
     }
 
     // Runs every frame
@@ -469,7 +476,7 @@ impl MultiPlayerBot for MultiTreeSearchBot {
         self.frame += 1;
 
         // planned key? cross it off, otherwise delete the plan and make a new one bellow
-        let my_action = p_actions[0];
+        let my_action = p_actions[self.player_id];
         if self.planned_keys.front().map(|k| to_action(*k)) == Some(my_action) {
             self.planned_keys.pop_front();
         } else {
@@ -478,8 +485,8 @@ impl MultiPlayerBot for MultiTreeSearchBot {
 
         // make a new plan, since a new piece showed up. Garbage only lands when a piece
         // locks, which is exactly when we replan, so the new plan sees any new garbage.
-        if self.planned_keys.is_empty() && !self.engines[0].board.is_over {
-            self.planned_keys = plan_for(&self.engines[0]);
+        if self.planned_keys.is_empty() && !self.engines[self.player_id].board.is_over {
+            self.planned_keys = plan_for(&self.engines[self.player_id]);
         }
     }
 }
@@ -493,6 +500,11 @@ impl MultiPlayerBot for MultiRandomBot {
         
         let next_action = Self::random_action(&mut rng);
         MultiRandomBot { rng, next_action }
+    }
+
+    fn start_game(&mut self, _player_id: u8, seed: [u8; 16]){
+        self.rng = RngAlgorithm::from_seed(seed);
+        self.next_action = Self::random_action(&mut self.rng);
     }
 
     fn get_move(&self) -> TetrisAction {

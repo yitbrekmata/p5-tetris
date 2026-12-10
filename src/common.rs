@@ -10,10 +10,10 @@ use crate::game_engine::Move;
 #[derive(Clone)]
 pub enum ClientCmd{
     Gameover(String),
-    Gamestarted(u8, u64),
+    Gamestarted(u8, [u8; 16]),
     Queueing,
     Frame(usize, Move, Move),
-    Leaderboard(Leaderboard),
+    Leaderboard(String),
     OK,
     Err
 }
@@ -27,21 +27,37 @@ pub enum NetworkCmd{
     Ignore
 }
 
-#[derive(Debug, Clone)]
-pub struct Leaderboard{
-    pub leaderboard: Vec<String>
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PlayerStats{
+    pub elo: f64,
+    pub wins: u32,
+    pub losses: u32,
+    pub draws: u32,
 }
+
+type Leaderboard = HashMap<String, PlayerStats>;
 
 // loss = 0, win = 1, draw = 2
 pub struct GameResult{
+    pub p1_username: &str, 
+    pub p2_username: &str,
     pub win: i8,
     pub ticks: usize
 }
 
 pub struct GameConnection<'a>{
     pub player_id: u8,
-    pub seed: u64,
+    pub seed: [u8; 16],
     pub connection: &'a mut BufReader<TcpStream>
+}
+
+pub fn format_seed(seed: [u8; 16]) -> String{
+    u128::from_le_bytes(seed).to_string()
+}
+
+pub fn parse_seed(text: &str) -> io::Result<[u8; 16]>{
+    let seed: u128 = text.parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    Ok(seed.to_le_bytes())
 }
 
 // reads a single line from the connection

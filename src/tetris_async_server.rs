@@ -346,15 +346,16 @@ async fn simulate_game(mut player_one: MatchRequest, mut player_two: MatchReques
     // GameEngine::new will reads json files from disk, which blocks
     let resources = config.resources.clone();
     let engine_setup = tokio::task::spawn_blocking(move || {
-        return [GameEngine::new(&resources), GameEngine::new(&resources)];
+        let seed = crate::parser::fetch_board_config().random_seed;
+        let engines = [GameEngine::new_with_seed(&resources, seed), GameEngine::new_with_seed(&resources, seed)];
+        (engines, seed)
 
     });
-    let mut engines = engine_setup.await.unwrap();
+    let (mut engines, seed) = engine_setup.await.unwrap();
 
-    // never use this seed i think b/c we just use the config.json seed always?
-    let seed: u64 = 0;
-    let _ = player_one.tx_client.send(format!("GAME_START 0 {}", seed)); //throw away, unsused results
-    let _ = player_two.tx_client.send(format!("GAME_START 1 {}", seed));
+    let seed_text = crate::common::format_seed(seed);
+    let _ = player_one.tx_client.send(format!("GAME_START 0 {}", seed_text));
+    let _ = player_two.tx_client.send(format!("GAME_START 1 {}", seed_text));
 
     //for trace file, every applied move gets added on
     let mut p1_trace = String::new();

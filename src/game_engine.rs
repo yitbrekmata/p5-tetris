@@ -127,7 +127,16 @@ impl GameEngine  {
     // Instantiates a parser, gameboard, randomizer_bag
     pub fn new(file_name: &str) -> Self{
         let game_config = GameConfig::new(fetch_board_config(), fetch_tetrominoes(), fetch_wall_kicks()); 
+        Self::from_config(game_config)
+    }
 
+    pub fn new_with_seed(_file_name: &str, seed: [u8; 16]) -> Self{
+        let mut game_config = GameConfig::new(fetch_board_config(), fetch_tetrominoes(), fetch_wall_kicks());
+        game_config.board.random_seed = seed;
+        Self::from_config(game_config)
+    }
+
+    fn from_config(game_config: GameConfig) -> Self{
         let width = game_config.board.width;
         let height = game_config.board.height;
 

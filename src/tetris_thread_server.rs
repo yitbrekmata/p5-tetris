@@ -5,12 +5,12 @@ use std::io;
 use std::io::{BufReader, BufWriter};
 use std::thread;
 use std::sync::{Mutex, Arc};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SendError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel};
 use crate::game_engine::{self, GameEngine};
 use std::time::{Instant, Duration};
 
 use crate::game_engine::Move;
-use crate::common::{ClientCmd, NetworkCmd, PlayerStats, send_line, parse_server_tcp};
+use crate::common::{ClientCmd, NetworkCmd, PlayerStats, send_line, parse_server_tcp, format_seed};
 
 const LEADERBOARD_FILE: &str = "thread/leaderboard.json";
 const STARTING_ELO: f64 = 1000.0;
@@ -32,7 +32,7 @@ pub enum ServerCmd{
     GetLeaderboard(Sender<ClientCmd>),
     UpdateLeaderboard(GameResult, Sender<u8>),
     Register(String, Sender<ClientCmd>),
-    Ignore
+    IsRegistered(String, Sender<bool>),
 }
 
 pub struct ClientConnection{
@@ -45,7 +45,7 @@ pub struct ClientConnection{
 pub enum ClientState{
     Connected, 
     Queued, 
-    InGame(Sender<ServerCmd>),
+    InGame,
     Disconnected
 }
 
@@ -53,7 +53,8 @@ pub struct MatchRequest{
     pub username: String, 
     pub tx_client: Sender<ClientCmd>,
     pub rx_client: Receiver<ServerCmd>,
-    pub client_state: Arc<Mutex<ClientState>>
+    pub client_state: Arc<Mutex<ClientState>>,
+    pub tx_accepted: Sender<bool>,
 }
 
 pub struct Server{
@@ -128,6 +129,10 @@ impl Server{
                     let _ = tx.send(ClientCmd::Leaderboard(text));
                 }
 
+                ServerCmd::IsRegistered(username, tx) => {
+                    let _ = tx.send(leaderboard.contains_key(&username));
+                }
+
                 ServerCmd::UpdateLeaderboard(result, tx) => {
                     update_elo(
                         &mut leaderboard,
@@ -136,21 +141,27 @@ impl Server{
                         result.win,
                     );
 
-                    save_leaderboard(&leaderboard, "");
+                    if let Err(error) = save_leaderboard(&leaderboard, "") {
+                        eprintln!("could not save leaderboard after game: {error}");
+                    }
 
                     let _ = tx.send(1);
                 }
 
                 ServerCmd::Register(username, tx) => {
-                    let mut leaderboard = load_leaderboard(); 
                     let response = register(&mut leaderboard, &username); 
-                    save_leaderboard(&leaderboard, "tmp");
                     
                     if response == "OK"{
-                        tx.send(ClientCmd::OK); 
+                        if let Err(error) = save_leaderboard(&leaderboard, "tmp") {
+                            leaderboard.remove(&username);
+                            eprintln!("could not save new registration: {error}");
+                            let _ = tx.send(ClientCmd::Err);
+                        } else {
+                            let _ = tx.send(ClientCmd::OK);
+                        }
                     }
                     else if response == "ERR"{
-                        tx.send(ClientCmd::Err);
+                        let _ = tx.send(ClientCmd::Err);
                     }
                 }
 
@@ -165,7 +176,7 @@ impl Server{
     pub fn client_reader(reader_connection: TcpStream, tx_writer: Sender<ClientCmd>, tx_match: Sender<ServerCmd>, tx_leaderboard: Sender<ServerCmd>, client_state: Arc<Mutex<ClientState>>) -> io::Result<()>{
         
         let mut reader = BufReader::new(reader_connection); 
-        let mut tx_game : Option<Sender<ServerCmd>> = None; 
+        let mut tx_game : Option<SyncSender<ServerCmd>> = None; 
 
         loop{
             let cmd = parse_server_tcp(&mut reader);
@@ -180,25 +191,26 @@ impl Server{
 
             match cmd{
                 NetworkCmd::Matchmake(username) => {
-                    if let Some(game) = &tx_game {
-                        if game.send(ServerCmd::Ignore).is_ok() {
-                            continue;
-                        }
-                        
-                        tx_game = None;
-                    }
-
-                    let (reader_tx, reader_rx) = channel();
-                    let req = MatchRequest{username: username, tx_client: tx_writer.clone(), rx_client: reader_rx, client_state: client_state.clone()}; 
+                    let (reader_tx, reader_rx) = sync_channel(1);
+                    let (accepted_tx, accepted_rx) = channel();
+                    let req = MatchRequest{username: username, tx_client: tx_writer.clone(), rx_client: reader_rx, client_state: client_state.clone(), tx_accepted: accepted_tx};
                     if tx_match.send(ServerCmd::Matchmake(req)).is_err() {
                         break;
                     }
-                    tx_game = Some(reader_tx);
+                    if accepted_rx.recv().unwrap_or(false){
+                        tx_game = Some(reader_tx);
+                    }
                 }
                 NetworkCmd::Input(action) => {
-                    if let Some(sender) = &tx_game{
-                        let server_cmd = ServerCmd::Input(action); 
-                        sender.send(server_cmd); 
+                    if let Some(sender) = &mut tx_game{
+                        let server_cmd = ServerCmd::Input(action);
+                        match sender.try_send(server_cmd){
+                            Ok(_) => {}
+                            Err(TrySendError::Full(_)) => {}, 
+                            Err(TrySendError::Disconnected(_)) => {
+                                tx_game = None; 
+                            }
+                        } 
                     }
                 }
                 NetworkCmd::Leaderboard => {
@@ -206,7 +218,6 @@ impl Server{
                 }
                 NetworkCmd::Register(username) => {
                     tx_leaderboard.send(ServerCmd::Register(username, tx_writer.clone()));
-                    tx_writer.send(ClientCmd::OK);
                 }
                 NetworkCmd::Ignore => {}
             }
@@ -222,12 +233,12 @@ impl Server{
         for cmd in rx {
             let line = match cmd {
                 ClientCmd::Gameover(result) => format!("GAMEOVER {}", result),
-                ClientCmd::Gamestarted(frame, seed) => format!("GAME_STARTED {} {}", frame, seed),
+                ClientCmd::Gamestarted(frame, seed) => format!("GAME_START {} {}", frame, format_seed(seed)),
                 ClientCmd::Frame(frame, p1, p2) => format!("FRAME {} {:?} {:?}", frame, p1, p2),
-                ClientCmd::Queueing => "QUEUEING".to_string(),
+                ClientCmd::Queueing => "QUEUING".to_string(),
                 ClientCmd::Err => "ERR".to_string(),
                 ClientCmd::OK => "OK".to_string(),
-                ClientCmd::Leaderboard(board) => format!("LEADERBOARD {:?}", board),
+                ClientCmd::Leaderboard(board) => board,
             };
             if send_line(&mut writer, &line).is_err() {
                 *shared_state.lock().unwrap() = ClientState::Disconnected; 
@@ -238,62 +249,134 @@ impl Server{
 
     // listens on rx for requests to matchmake. 
     pub fn matchmaker_manager(rx: Receiver<ServerCmd>, leaderboard_tx: Sender<ServerCmd>) -> io::Result<()>{
-        let mut waiting : Option<MatchRequest> = None; 
+        let mut clients: HashMap<String, Arc<Mutex<ClientState>>> = HashMap::new();
+        let mut waiting: VecDeque<MatchRequest> = VecDeque::new();
 
-        // Wait until it receives a match request and timeout after a second to 
-        // check queue only holds clients still connected... 
         loop{
+            for _ in 0..waiting.len(){
+                let request = waiting.pop_front().unwrap();
+                if matches!(&*request.client_state.lock().unwrap(), ClientState::Disconnected){
+                    clients.remove(&request.username);
+                }
+                else{
+                    waiting.push_back(request);
+                }
+            }
+
+            let mut inactive = Vec::new();
+            for (username, state) in &clients{
+                match &*state.lock().unwrap(){
+                    ClientState::Connected | ClientState::Disconnected => {
+                        inactive.push(username.clone());
+                    }
+                    _ => {}
+                }
+            }
+            for username in inactive{
+                clients.remove(&username);
+            }
+
             let cmd = match rx.recv_timeout(Duration::new(1, 0)) {
                 Ok(cmd) => cmd, 
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(waiting_player) = &waiting{
-                        if matches!(&*waiting_player.client_state.lock().unwrap(), ClientState::Disconnected){
-                            waiting = None; 
-                        }
-                    }
-                    continue; 
-                },
-                Err(RecvTimeoutError::Disconnected) => {
-                    continue;
-                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
             };
 
             match cmd{
                 ServerCmd::Matchmake(request) => {
-                    request.tx_client.send(ClientCmd::Queueing);
-                    if let Some(waiting) = waiting.take(){
- 
-                        let p1 = ClientConnection{
-                            username: waiting.username, 
-                            tx_client: waiting.tx_client, 
-                            rx_client: waiting.rx_client,
-                            client_state: waiting.client_state.clone()
-                        }; 
-
-                        let p2 = ClientConnection{
-                            username: request.username, 
-                            tx_client: request.tx_client,
-                            rx_client: request.rx_client,
-                            client_state: request.client_state.clone()
-                        };
-
-                        p1.tx_client.send(ClientCmd::Gamestarted(0, 0));
-                        p2.tx_client.send(ClientCmd::Gamestarted(0, 0));
-
-                        let leaderboard_tx = leaderboard_tx.clone(); 
-                        thread::spawn(move ||{
-                            let result = Self::simulate_game(p1, p2, leaderboard_tx); 
-                        });
+                    let (registered_tx, registered_rx) = channel();
+                    if leaderboard_tx.send(ServerCmd::IsRegistered(request.username.clone(), registered_tx)).is_err(){
+                        break;
                     }
-                    else{
-                        waiting = Some(request);
-                        continue; 
+                    if !registered_rx.recv().unwrap_or(false){
+                        let _ = request.tx_client.send(ClientCmd::Err);
+                        let _ = request.tx_accepted.send(false);
+                        continue;
                     }
-                    
+
+                    if let Some(state) = clients.get(&request.username){
+                        match &*state.lock().unwrap(){
+                            ClientState::Queued | ClientState::InGame => {
+                                let _ = request.tx_client.send(ClientCmd::Err);
+                                let _ = request.tx_accepted.send(false);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    {
+                        let mut state = request.client_state.lock().unwrap();
+                        match &*state{
+                            ClientState::Connected => *state = ClientState::Queued,
+                            _ => {
+                                let _ = request.tx_client.send(ClientCmd::Err);
+                                let _ = request.tx_accepted.send(false);
+                                continue;
+                            }
+                        }
+                    }
+
+                    clients.insert(request.username.clone(), request.client_state.clone());
+                    let _ = request.tx_client.send(ClientCmd::Queueing);
+                    let _ = request.tx_accepted.send(true);
+                    waiting.push_back(request);
                 }
                 _ => {}
+            }
+
+            if waiting.len() >= 2{
+                let first = waiting.pop_front().unwrap();
+                let second = waiting.pop_front().unwrap();
+                let first_left;
+                let second_left;
+
+                {
+                    let mut first_state = first.client_state.lock().unwrap();
+                    let mut second_state = second.client_state.lock().unwrap();
+                    first_left = matches!(&*first_state, ClientState::Disconnected);
+                    second_left = matches!(&*second_state, ClientState::Disconnected);
+                    if !first_left && !second_left{
+                        *first_state = ClientState::InGame;
+                        *second_state = ClientState::InGame;
+                    }
+                }
+
+                if first_left || second_left{
+                    if second_left{
+                        clients.remove(&second.username);
+                    }
+                    else{
+                        waiting.push_front(second);
+                    }
+                    if first_left{
+                        clients.remove(&first.username);
+                    }
+                    else{
+                        waiting.push_front(first);
+                    }
+                    continue;
+                }
+
+                let p1 = ClientConnection{
+                    username: first.username,
+                    tx_client: first.tx_client,
+                    rx_client: first.rx_client,
+                    client_state: first.client_state,
+                };
+                let p2 = ClientConnection{
+                    username: second.username,
+                    tx_client: second.tx_client,
+                    rx_client: second.rx_client,
+                    client_state: second.client_state,
+                };
+
+                let leaderboard_tx = leaderboard_tx.clone();
+                thread::spawn(move ||{
+                    let _ = Self::simulate_game(p1, p2, leaderboard_tx);
+                });
+            }
         }
-    }
 
         Ok(())
     }
@@ -301,7 +384,10 @@ impl Server{
     // a single thread runs this
     pub fn simulate_game(player_one: ClientConnection, player_two: ClientConnection, leaderboard_tx: Sender<ServerCmd>) -> io::Result<()>{
         let mut frame: usize = 0; 
-        let mut engines = [GameEngine::new(""), GameEngine::new("")]; 
+        let seed = crate::parser::fetch_board_config().random_seed;
+        let mut engines = [GameEngine::new_with_seed("", seed), GameEngine::new_with_seed("", seed)];
+        let _ = player_one.tx_client.send(ClientCmd::Gamestarted(0, seed));
+        let _ = player_two.tx_client.send(ClientCmd::Gamestarted(1, seed));
         let tick_duration = Duration::from_secs_f64(1.0 / 60.0); 
         let mut next_tick = Instant::now(); 
 
@@ -322,6 +408,7 @@ impl Server{
                 break; 
             }
 
+            
             if let Ok(cmd) = player_one.rx_client.try_recv(){
                 if let ServerCmd::Input(action) = cmd{
                     player_one_move = action; 
@@ -391,8 +478,20 @@ impl Server{
         leaderboard_tx.send(ServerCmd::UpdateLeaderboard(result, ack_tx));
         ack_rx.recv();
 
-        player_one.tx_client.send(ClientCmd::Gameover(player_one_msg.to_string()));
-        player_two.tx_client.send(ClientCmd::Gameover(player_two_msg.to_string()));
+        {
+            let mut state = player_one.client_state.lock().unwrap();
+            if !matches!(&*state, ClientState::Disconnected){
+                *state = ClientState::Connected;
+            }
+            let _ = player_one.tx_client.send(ClientCmd::Gameover(player_one_msg.to_string()));
+        }
+        {
+            let mut state = player_two.client_state.lock().unwrap();
+            if !matches!(&*state, ClientState::Disconnected){
+                *state = ClientState::Connected;
+            }
+            let _ = player_two.tx_client.send(ClientCmd::Gameover(player_two_msg.to_string()));
+        }
 
         Ok(())
     } 
@@ -443,17 +542,17 @@ fn leaderboard_text(players: &Leaderboard) -> String{
     return text;
 }
 
-fn save_leaderboard(players: &Leaderboard, temp_name: &str) {
-    let json = match serde_json::to_string(players) {
-        Ok(json) => json,
-        Err(_) => return,
-    };
+fn save_leaderboard(players: &Leaderboard, temp_name: &str) -> io::Result<()> {
+    let json = serde_json::to_string(players).map_err(io::Error::other)?;
+
+    if let Some(parent) = std::path::Path::new(LEADERBOARD_FILE).parent() {
+        std::fs::create_dir_all(parent)?;
+    }
 
     let temp_path = format!("{}.{}.tmp", LEADERBOARD_FILE, temp_name);
 
-    if std::fs::write(&temp_path, json).is_ok() {
-        let _ = std::fs::rename(&temp_path, LEADERBOARD_FILE);
-    }
+    std::fs::write(&temp_path, json)?;
+    std::fs::rename(&temp_path, LEADERBOARD_FILE)
 }
 
 fn update_elo(players: &mut Leaderboard, p1_name: &str, p2_name: &str, winner: i8){
