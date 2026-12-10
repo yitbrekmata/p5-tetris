@@ -40,6 +40,17 @@ pub struct PlayerStats{
     pub wins: u32,
     pub losses: u32,
     pub draws: u32,
+    // missing in leaderboard.json files saved before this field existed; filled in on load
+    #[serde(default)]
+    pub winrate: f64,
+}
+
+impl PlayerStats{
+    // wins / games played (draws count as games), 0 if no games yet
+    pub fn update_winrate(&mut self){
+        let games = (self.wins + self.losses + self.draws) as f64;
+        self.winrate = if games == 0.0 { 0.0 } else { self.wins as f64 / games };
+    }
 }
 
 pub type Leaderboard = HashMap<String, PlayerStats>;
@@ -183,6 +194,9 @@ pub fn update_elo(players: &mut Leaderboard, p1_name: &str, p2_name: &str, winne
         else{
             stats.draws += 1;
         }
+
+        // update winrate
+        stats.update_winrate();
     }
 
     // p2
@@ -198,6 +212,10 @@ pub fn update_elo(players: &mut Leaderboard, p1_name: &str, p2_name: &str, winne
         else{
             stats.draws += 1;
         }
+
+        // update winrate
+        stats.update_winrate();
+
     }
 }
 
@@ -208,7 +226,7 @@ pub fn register(state: &mut Leaderboard, username: &str) -> String{
     if state.contains_key(username){ 
         return "ERR".to_string();
     }
-    let new_player = PlayerStats{ elo: STARTING_ELO, wins: 0, losses: 0, draws: 0 }; // defualt vals for stats
+    let new_player = PlayerStats{ elo: STARTING_ELO, wins: 0, losses: 0, draws: 0, winrate: 0.0}; // defualt vals for stats
     state.insert(username.to_string(), new_player);
     return "OK".to_string();
 }
@@ -271,5 +289,127 @@ pub fn serialize_leaderboard(players: &Leaderboard) -> io::Result<String>{
 }
 
 pub fn deserialize_leaderboard(text: &str) -> io::Result<Leaderboard>{
-    serde_json::from_str(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let mut players: Leaderboard = serde_json::from_str(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // recompute so old files (no winrate saved) get correct values instead of 0
+    for stats in players.values_mut(){
+        stats.update_winrate();
+    }
+    Ok(players)
+}
+
+
+/*      elo matchmaking (shared by every server)      */
+
+// How far apart two bots' elos may be when they first join the queue.
+const MATCH_BASE_WINDOW: f64 = 50.0;
+// Extra elo difference allowed for every second a bot has waited.
+const MATCH_WINDOW_GROWTH_PER_SEC: f64 = 5.0;
+// After this long a bot gets matched with anyone, so queue times stay bounded.
+const MATCH_MAX_WAIT: Duration = Duration::from_secs(10);
+
+// One bot waiting in the queue. `handle` is whatever the server uses to reach the client
+// (a client id in the process server, a MatchRequest in the thread/async servers).
+pub struct QueueEntry<T>{
+    pub handle: T,
+    pub username: String,
+    pub elo: f64,
+    pub joined: Instant,
+}
+
+// A pairing the matchmaker made. The wait times and elo gap are useful for the part 5 metrics.
+pub struct Matched<T>{
+    pub player_one: QueueEntry<T>,
+    pub player_two: QueueEntry<T>,
+    pub wait_one: Duration,
+    pub wait_two: Duration,
+    pub elo_gap: f64,
+}
+
+// Elo matchmaker with a search window that widens the longer a bot waits.
+// The longest-waiting bot is matched first, with the closest-elo bot that fits its window.
+// Holds no locks and does no I/O, so each server owns one in whatever way suits it.
+pub struct EloMatchmaker<T>{
+    queue: Vec<QueueEntry<T>>, // kept in join order, oldest first
+}
+
+impl<T> EloMatchmaker<T>{
+    pub fn new() -> Self{
+        EloMatchmaker{ queue: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize{
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool{
+        self.queue.is_empty()
+    }
+
+    pub fn contains(&self, username: &str) -> bool{
+        self.queue.iter().any(|e| e.username == username)
+    }
+
+    // adds a bot to the back of the queue using its current elo from the leaderboard
+    pub fn join(&mut self, handle: T, username: &str, elo: f64){
+        self.queue.push(QueueEntry{ handle, username: username.to_string(), elo, joined: Instant::now() });
+    }
+
+    // removes a bot (e.g. it disconnected while waiting) and hands its entry back
+    pub fn leave(&mut self, username: &str) -> Option<QueueEntry<T>>{
+        let index = self.queue.iter().position(|e| e.username == username)?;
+        Some(self.queue.remove(index))
+    }
+
+    // largest elo difference a bot that has waited `waited` will accept
+    pub fn window(waited: Duration) -> f64{
+        if waited >= MATCH_MAX_WAIT{
+            return f64::INFINITY;
+        }
+        MATCH_BASE_WINDOW + MATCH_WINDOW_GROWTH_PER_SEC * waited.as_secs_f64()
+    }
+
+    // Finds one pair, if any. Call it again until it returns None to start every possible game.
+    // Windows widen over time, so call this periodically too, not only when someone joins.
+    pub fn next_match(&mut self) -> Option<Matched<T>>{
+        let now = Instant::now();
+        for i in 0..self.len(){
+            let waited_i = now.duration_since(self.queue[i].joined);
+            let mut best: Option<(usize, f64)> = None;
+
+            for j in 0..self.len(){
+                if i == j || self.queue[i].username == self.queue[j].username{
+                    continue; // cant matchmake with yourself
+                }
+                let waited_j = now.duration_since(self.queue[j].joined);
+                let gap = (self.queue[i].elo - self.queue[j].elo).abs();
+                // the pair is allowed if the bot that has waited longer is fine with the gap
+                // in more simpler terms, if at least one of the bots is allowed to matchmake, then both 
+                // can matchmake
+                let allowed = Self::window(waited_i).max(Self::window(waited_j));
+                if gap > allowed{
+                    continue; // do not matchmake if the elo gap is too much
+                }
+                if best.map_or(true, |(_, best_gap)| gap < best_gap){
+                    best = Some((j, gap));
+                }
+            }
+
+            if let Some((j, gap)) = best{
+                // remove the later index first so the earlier one doesn't shift
+                let (first, second) = if i < j { (i, j) } else { (j, i) };
+                let later = self.queue.remove(second); // remove later index first to avoid index sliding 
+                let earlier = self.queue.remove(first);
+                let wait_one = now.duration_since(earlier.joined);
+                let wait_two = now.duration_since(later.joined);
+                return Some(Matched{ player_one: earlier, player_two: later, wait_one, wait_two, elo_gap: gap });
+            }
+        }
+        None
+    }
+}
+
+impl<T> Default for EloMatchmaker<T>{
+    fn default() -> Self{
+        Self::new()
+    }
 }

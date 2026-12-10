@@ -12,7 +12,7 @@ use std::time::{Instant, Duration, SystemTime, UNIX_EPOCH};
 use crate::game_engine::Move;
 use crate::server_common::{ClientCmd, NetworkCmd, Leaderboard, send_line, parse_server_tcp,
     register, update_elo, leaderboard_text, format_client_cmd, outcome_for,
-    tick_stats_text, trace_text, serialize_leaderboard, deserialize_leaderboard};
+    tick_stats_text, trace_text, serialize_leaderboard, deserialize_leaderboard, EloMatchmaker};
 
 use std::path::{Path, PathBuf};
 
@@ -41,7 +41,7 @@ pub enum ServerCmd{
     GetLeaderboard(Sender<ClientCmd>),
     UpdateLeaderboard(GameResult, Sender<io::Result<()>>),
     Register(String, Sender<ClientCmd>),
-    IsRegistered(String, Sender<bool>),
+    IsRegistered(String, Sender<Option<f64>>), // replies with the bot's elo, or None if not registered
 }
 
 pub struct ClientConnection{
@@ -179,7 +179,7 @@ impl Server{
                 }
 
                 ServerCmd::IsRegistered(username, tx) => {
-                    let _ = tx.send(leaderboard.contains_key(&username));
+                    let _ = tx.send(leaderboard.get(&username).map(|stats| stats.elo));
                 }
 
                 ServerCmd::UpdateLeaderboard(result, tx) => {
@@ -287,18 +287,16 @@ impl Server{
     // listens on rx for requests to matchmake. 
     pub fn matchmaker_manager(rx: Receiver<ServerCmd>, leaderboard_tx: Sender<ServerCmd>, config: ThreadServerConfig) -> io::Result<()>{
         let mut clients: HashMap<String, Arc<Mutex<ClientState>>> = HashMap::new();
-        let mut waiting: VecDeque<MatchRequest> = VecDeque::new();
+        let mut waiting: EloMatchmaker<MatchRequest> = EloMatchmaker::new();
         let start_time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
         let mut game_count = 0;
 
         loop{
-            for _ in 0..waiting.len(){
-                let request = waiting.pop_front().unwrap();
-                if matches!(&*request.client_state.lock().unwrap(), ClientState::Disconnected){
-                    clients.remove(&request.username);
-                }
-                else{
-                    waiting.push_back(request);
+            // take anyone who disconnected while queued out of the queue
+            // (the sweep below then removes them from clients)
+            for (username, state) in &clients{
+                if matches!(&*state.lock().unwrap(), ClientState::Disconnected){
+                    waiting.leave(username);
                 }
             }
 
@@ -315,23 +313,27 @@ impl Server{
                 clients.remove(&username);
             }
 
+            // on a timeout we still fall through to the pairing below, since elo windows widen over time
             let cmd = match rx.recv_timeout(Duration::new(1, 0)) {
-                Ok(cmd) => cmd, 
-                Err(RecvTimeoutError::Timeout) => continue,
+                Ok(cmd) => Some(cmd),
+                Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
 
             match cmd{
-                ServerCmd::Matchmake(request) => {
+                Some(ServerCmd::Matchmake(request)) => {
                     let (registered_tx, registered_rx) = channel();
                     if leaderboard_tx.send(ServerCmd::IsRegistered(request.username.clone(), registered_tx)).is_err(){
                         break;
                     }
-                    if !registered_rx.recv().unwrap_or(false){
-                        let _ = request.tx_client.send(ClientCmd::Err);
-                        let _ = request.tx_accepted.send(false);
-                        continue;
-                    }
+                    let elo = match registered_rx.recv().unwrap_or(None){
+                        Some(elo) => elo,
+                        None => {
+                            let _ = request.tx_client.send(ClientCmd::Err);
+                            let _ = request.tx_accepted.send(false);
+                            continue;
+                        }
+                    };
 
                     if let Some(state) = clients.get(&request.username){
                         match &*state.lock().unwrap(){
@@ -359,14 +361,17 @@ impl Server{
                     clients.insert(request.username.clone(), request.client_state.clone());
                     let _ = request.tx_client.send(ClientCmd::Queueing);
                     let _ = request.tx_accepted.send(true);
-                    waiting.push_back(request);
+                    let username = request.username.clone();
+                    waiting.join(request, &username, elo);
                 }
                 _ => {}
             }
 
-            if waiting.len() >= 2{
-                let first = waiting.pop_front().unwrap();
-                let second = waiting.pop_front().unwrap();
+            // start every game the elo matchmaker can make right now
+            while let Some(pair) = waiting.next_match(){
+                let (first_elo, second_elo) = (pair.player_one.elo, pair.player_two.elo);
+                let first = pair.player_one.handle;
+                let second = pair.player_two.handle;
                 let first_left;
                 let second_left;
 
@@ -381,18 +386,21 @@ impl Server{
                     }
                 }
 
+                // someone left right before the game started: put whoever is still here back in the queue
                 if first_left || second_left{
                     if second_left{
                         clients.remove(&second.username);
                     }
                     else{
-                        waiting.push_front(second);
+                        let username = second.username.clone();
+                        waiting.join(second, &username, second_elo);
                     }
                     if first_left{
                         clients.remove(&first.username);
                     }
                     else{
-                        waiting.push_front(first);
+                        let username = first.username.clone();
+                        waiting.join(first, &username, first_elo);
                     }
                     continue;
                 }

@@ -29,6 +29,13 @@ impl Drop for ActiveBot<'_> {
     }
 }
 
+// One bot's results during this run, for the average winrate.
+#[derive(Default)]
+struct BotRecord {
+    wins: AtomicUsize,
+    games: AtomicUsize,
+}
+
 #[derive(Parser)]
 #[command(name = "load-generator")]
 struct Args {
@@ -68,7 +75,7 @@ async fn play_game(
     connection: &mut BufReader<TcpStream>,
     username: &str,
     bot: &mut MultiRandomBot,
-) -> Result<()> {
+) -> Result<bool> {
     send(connection, &format!("MATCHMAKE {username}")).await?;
     loop {
         let line = receive(connection).await?;
@@ -112,7 +119,8 @@ async fn play_game(
                 bot.update_with(&actions);
                 send(connection, &format!("INPUT {:?}", bot.get_move())).await?;
             }
-            Some("GAMEOVER") => return Ok(()),
+            // true if this bot won (LOSS and DRAW both count as not winning)
+            Some("GAMEOVER") => return Ok(tokens.next() == Some("WIN")),
             _ => return Err(invalid()),
         }
     }
@@ -130,6 +138,7 @@ async fn run_client(
     completed: &AtomicUsize,
     failed: &AtomicUsize,
     active: &AtomicUsize,
+    record: &BotRecord,
     mut bot: MultiRandomBot,
 ) {
     random_wait().await;
@@ -141,17 +150,23 @@ async fn run_client(
                 send(&mut connection, &format!("REGISTER {username}")).await?;
                 let response = receive(&mut connection).await?;
                 match response.as_str() {
-                    "OK" => registered = true,
+                    // ERR means the name is taken, i.e. this bot was registered by an
+                    // earlier run (saved leaderboard), so just go matchmake with it
+                    "OK" | "ERR" => registered = true,
                     _ => return Err(protocol_error("registration", &response)),
                 }
             }
             loop {
-                {
+                let won = {
                     // Active includes matchmaking and playing, but excludes pauses.
                     let _active = ActiveBot::new(active);
-                    play_game(&mut connection, username, &mut bot).await?;
-                }
+                    play_game(&mut connection, username, &mut bot).await?
+                };
                 completed.fetch_add(1, Ordering::Relaxed);
+                record.games.fetch_add(1, Ordering::Relaxed);
+                if won {
+                    record.wins.fetch_add(1, Ordering::Relaxed);
+                }
                 random_wait().await;
             }
         }
@@ -181,6 +196,8 @@ async fn main() -> Result<()> {
     let completed = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicUsize::new(0));
     let active = Arc::new(AtomicUsize::new(0));
+    // one record per bot, indexed by bot number
+    let records: Arc<Vec<BotRecord>> = Arc::new((0..args.n).map(|_| BotRecord::default()).collect());
     let sampled_active = active.clone();
     let sampler = tokio::spawn(async move {
         let mut samples = Vec::new();
@@ -204,11 +221,12 @@ async fn main() -> Result<()> {
         let completed = completed.clone();
         let failed = failed.clone();
         let active = active.clone();
+        let records = records.clone();
         let bot = bot_template.clone();
         tasks.spawn(async move {
             let _ = timeout_at(
                 deadline,
-                run_client(&server, &username, &completed, &failed, &active, bot),
+                run_client(&server, &username, &completed, &failed, &active, &records[i], bot),
             )
             .await;
         });
@@ -237,6 +255,19 @@ async fn main() -> Result<()> {
         average_active / args.n as f64 * 100.0,
         samples.len(),
     );
+    // mean of each bot's wins/games (draws count as games, same as the server's winrate),
+    // only counting bots that finished at least one game this run
+    let mut winrate_total = 0.0;
+    let mut bots_with_games = 0;
+    for record in records.iter() {
+        let games = record.games.load(Ordering::Relaxed);
+        if games > 0 {
+            winrate_total += record.wins.load(Ordering::Relaxed) as f64 / games as f64;
+            bots_with_games += 1;
+        }
+    }
+    let average_winrate = if bots_with_games == 0 { 0.0 } else { winrate_total / bots_with_games as f64 };
+    println!("Average winrate: {:.3}", average_winrate);
     println!("Connections still active at the deadline were closed.");
     Ok(())
 }

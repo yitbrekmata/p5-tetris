@@ -11,7 +11,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::game_engine::{self, GameEngine, Move};
 use crate::server_common::{ClientCmd, NetworkCmd, Leaderboard, register, update_elo,
     leaderboard_text, parse_client_command, format_client_cmd, outcome_for,
-    tick_stats_text, trace_text, serialize_leaderboard, deserialize_leaderboard};
+    tick_stats_text, trace_text, serialize_leaderboard, deserialize_leaderboard, EloMatchmaker};
 
 // CONSTANTS (adjustable)
 const TICK_MICROS: u64 = 16667;                     // one tick is 1/60 sec
@@ -212,44 +212,44 @@ fn try_mark_busy(state: &SharedState, username: &str) -> bool {
 }
 
 // Matchmaker task holds the waiting players and pairs them up
-// currently FIFO: as soon as 2 are waiting, the 2 oldest play
-// TODO FOR PART 5 : make this better, i.e pair the closest elo and allow a bigger elo gap or smth
+// pairs bots by elo using the shared EloMatchmaker (see server_common.rs)
 async fn matchmaker_manager(mut rx_matchmaker: UnboundedReceiver<MatchmakerMsg>, state: SharedState, config: AsyncServerConfig){
-    let mut waiting: Vec<MatchRequest> = Vec::new();
+    let mut waiting: EloMatchmaker<MatchRequest> = EloMatchmaker::new();
+    // elo windows widen over time, so re-check the queue regularly even if no messages arrive
+    let mut retry = tokio::time::interval(Duration::from_millis(250));
     loop
     {
-        let msg = match rx_matchmaker.recv().await{
-            Some(msg) => msg,
-            None => break,
-        };
+        tokio::select! {
+            msg = rx_matchmaker.recv() => {
+                let msg = match msg{
+                    Some(msg) => msg,
+                    None => break,
+                };
 
-        match msg {
+                match msg {
 
-            MatchmakerMsg::Join(request) => {
-                waiting.push(request);
-            }
-            MatchmakerMsg::Leave(username) =>
-            {
-                // only matters if they're still waiting
-                // (if they're in a game, simulate_game notices on its own)
-                let mut found_at: Option<usize> = None;
-                for i in 0..waiting.len(){
-                    if waiting[i].username == username{
-                        found_at = Some(i);
+                    MatchmakerMsg::Join(request) => {
+                        // lock is dropped right away, never held across an await
+                        let elo = state.lock().unwrap().players.get(&request.username).map(|stats| stats.elo).unwrap_or(1000.0);
+                        let username = request.username.clone();
+                        waiting.join(request, &username, elo);
+                    }
+                    MatchmakerMsg::Leave(username) =>
+                    {
+                        // only matters if they're still waiting
+                        // (if they're in a game, simulate_game notices on its own)
+                        if waiting.leave(&username).is_some(){
+                            state.lock().unwrap().busy_players.remove( &username );
+                        }
                     }
                 }
-                if let Some(i ) = found_at{
-                    waiting.remove(i);
-                    state.lock().unwrap().busy_players.remove( &username );
-                }
             }
+            _ = retry.tick() => {}
         }
 
         // start as many games as possible
-        while waiting.len() >= 2 {
-            let player_one = waiting.remove(0);
-            let player_two = waiting.remove(0);
-            tokio::spawn(simulate_game(player_one, player_two, state.clone(), config.clone() ) );
+        while let Some(pair) = waiting.next_match() {
+            tokio::spawn(simulate_game(pair.player_one.handle, pair.player_two.handle, state.clone(), config.clone() ) );
         }
     }
 }

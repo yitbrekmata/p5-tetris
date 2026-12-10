@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::io;
 use std::io::{BufReader, BufWriter, Error, ErrorKind};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::thread; // only used for thread::sleep, no threads are spawned
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::game_engine::{self, GameEngine, Move};
 use crate::server_common::{read_line, send_line, parse_server_tcp, format_client_cmd,
     outcome_for, PlayerStats, register, update_elo, leaderboard_text, tick_stats_text,
-    trace_text, serialize_leaderboard, deserialize_leaderboard, format_seed, parse_seed};
+    trace_text, serialize_leaderboard, deserialize_leaderboard, format_seed, parse_seed, EloMatchmaker};
 pub use crate::server_common::{ClientCmd, NetworkCmd, Leaderboard, GameResult};
 
 // When this environment variable is set, main_server runs as a game child process instead of as
@@ -69,7 +69,7 @@ struct Lobby{
     players: HashMap<String, PlayerStats>, // every registered bot
     leaderboard_dirty: bool,
     busy: HashSet<String>,                 // bots that are queued or in a game
-    waiting: Option<usize>,                // same role as `waiting` in the thread matchmaker
+    queue: EloMatchmaker<usize>,           // queued client ids, paired by elo
     next_id: usize,                        // ids for clients and games
     start_time: u64,
     game_count: usize,
@@ -127,7 +127,7 @@ impl Server {
             players: load_leaderboard(&config.leaderboard_file), // get the old leaderboard back (empty if there isn't one yet)
             leaderboard_dirty: false,
             busy: HashSet::new(),
-            waiting: None,
+            queue: EloMatchmaker::new(),
             next_id: 0,
             start_time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
             game_count: 0,
@@ -210,10 +210,8 @@ impl Server {
         match client.state {
             // still waiting: take them out of the queue so they can matchmake again later
             ClientState::Queued => {
-                if lobby.waiting == Some(id) {
-                    lobby.waiting = None;
-                }
                 if let Some(name) = &client.username {
+                    lobby.queue.leave(name);
                     lobby.busy.remove(name);
                 }
             }
@@ -239,23 +237,14 @@ impl Server {
                     return;
                 }
                 lobby.busy.insert(username.clone());
+                let elo = lobby.players[&username].elo;
+                lobby.queue.join(id, &username, elo);
                 if let Some(client) = clients.get_mut(&id) {
                     client.username = Some(username);
+                    client.state = ClientState::Queued;
                 }
                 Self::send_to(clients, id, ClientCmd::Queueing);
-
-                // the matchmaker logic from the thread server
-                match lobby.waiting.take() {
-                    Some(other) if other != id && clients.contains_key(&other) => {
-                        Self::start_game(other, id, clients, games, lobby);
-                    }
-                    _ => {
-                        lobby.waiting = Some(id);
-                        if let Some(client) = clients.get_mut(&id) {
-                            client.state = ClientState::Queued;
-                        }
-                    }
-                }
+                // pairing happens in match_players, called every pass of the main loop
             }
             NetworkCmd::Input(action) => {
                 if let Some(ClientState::InGame(game_id, player)) = clients.get(&id).map(|c| c.state) {
@@ -281,6 +270,14 @@ impl Server {
                     Self::send_to(clients, id, ClientCmd::Err);
                 }
             }
+        }
+    }
+
+    // start a game for every pair the elo matchmaker can make right now.
+    // runs every loop pass (not just on MATCHMAKE) because the elo windows widen over time
+    fn match_players(clients: &mut HashMap<usize, ClientConnection>, games: &mut HashMap<usize, GameProcess>, lobby: &mut Lobby) {
+        while let Some(pair) = lobby.queue.next_match() {
+            Self::start_game(pair.player_one.handle, pair.player_two.handle, clients, games, lobby);
         }
     }
 
@@ -384,7 +381,16 @@ impl Server {
             let mut open = true;
             let mut result: Option<GameResult> = None;
 
-            while result.is_none() && matches!(has_data(&game.reader), Ok(true)) {
+            while result.is_none() {
+                match has_data(&game.reader) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    // socket error (e.g. reset): the child is gone, stop waiting on it
+                    Err(_) => {
+                        open = false;
+                        break;
+                    }
+                }
                 let Ok(line) = read_line(&mut game.reader) else {
                     open = false; // child closed the socket (crashed)
                     break;
@@ -417,11 +423,16 @@ impl Server {
                 continue;
             }
 
-            let Some(mut game) = games.remove(&game_id) else { continue };
+            let Some(game) = games.remove(&game_id) else { continue };
+            let GameProcess{ mut child, reader, writer, players, usernames } = game;
+            // close our end of the control socket first: the child waits for this before it
+            // exits (see the end of game_process), so waiting before closing would deadlock
+            drop(reader);
+            drop(writer);
             // reap the child so it doesn't stay around as a zombie
-            let _ = game.child.wait();
+            let _ = child.wait();
 
-            for (index, player) in game.players.into_iter().enumerate() {
+            for (index, player) in players.into_iter().enumerate() {
                 if let Some(client) = clients.get_mut(&player) {
                     if client.state == ClientState::InGame(game_id, index) {
                         client.state = ClientState::Idle;
@@ -435,7 +446,7 @@ impl Server {
             }
 
             // update both elos (a crashed game doesn't count), then let both players queue again
-            let [name_one, name_two] = &game.usernames;
+            let [name_one, name_two] = &usernames;
             if let Some(result) = &result {
                 update_elo(&mut lobby.players, name_one, name_two, result.win);
                 lobby.leaderboard_dirty = true;
@@ -560,6 +571,11 @@ impl Server {
         }
 
         send_line(&mut writer, &format!("RESULT {} {}", winner, frame))?;
+        // Don't exit yet. If we close while the parent's late INPUT lines are still unread,
+        // the OS resets the connection and the parent can lose RESULT. So stop writing, then
+        // read and throw away input until the parent closes its end after reading RESULT.
+        let _ = writer.get_ref().shutdown(Shutdown::Write);
+        while read_line(&mut reader).is_ok() {}
         Ok(())
     }
 }
