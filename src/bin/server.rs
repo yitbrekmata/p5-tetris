@@ -2,6 +2,7 @@ use p5_tetris::tetris_thread_server::{Server, ThreadServerConfig};
 use std::io;
 use clap::Parser;
 use p5_tetris::tetris_async_server::{AsyncServerConfig, run_async_server};
+use p5_tetris::tetris_process_server::ProcessServerConfig;
 
 #[derive(Parser)]
 struct Args{
@@ -35,6 +36,17 @@ pub fn main() -> io::Result<()>{
         };
         let runtime = tokio::runtime::Runtime::new()?;
         return runtime.block_on(run_async_server(config));
+    }
+
+    if args.mode == "multi-process"{
+        let config = ProcessServerConfig{
+            port: args.port,
+            resources: args.resources,
+            trace_dir: args.trace_dir,
+            tick_stats: args.tick_stats,
+            max_game_ticks: args.max_game_ticks,
+        };
+        return p5_tetris::tetris_process_server::Server::main_server(config);
     }
 
     let config = ThreadServerConfig{

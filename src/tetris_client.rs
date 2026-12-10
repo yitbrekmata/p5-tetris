@@ -120,8 +120,7 @@ impl<'a> GameConnection<'a> {
                 //result.ticks += 1; 
                 // read frame info
                 // pass to bot with update_with() 
-                bot.update_with(&[p1_move, p2_move]);
-                
+                bot.update_with(&[p1_move, p2_move]);                
                 // get next move from bot
                 // send move to server
                 let next_move = bot.get_move(); 
