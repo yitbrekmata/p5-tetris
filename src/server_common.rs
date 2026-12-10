@@ -360,6 +360,11 @@ impl<T> EloMatchmaker<T>{
         Some(self.queue.remove(index))
     }
 
+    // Keep join times and queue order when removing stale requests.
+    pub fn retain(&mut self, mut keep: impl FnMut(&QueueEntry<T>) -> bool){
+        self.queue.retain(|entry| keep(entry));
+    }
+
     // largest elo difference a bot that has waited `waited` will accept
     pub fn window(waited: Duration) -> f64{
         if waited >= MATCH_MAX_WAIT{

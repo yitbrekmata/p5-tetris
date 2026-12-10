@@ -47,7 +47,7 @@ pub struct MatchRequest{
 
 pub enum MatchmakerMsg{
     Join(MatchRequest),
-    Leave(String),  // distonected player, kick them
+    Leave { username: String, tx_client: UnboundedSender<String> },
 }
 
 // main entry poiont
@@ -111,14 +111,17 @@ async fn client_manager(connection: TcpStream, state: SharedState, tx_matchmaker
 
     // start the writer task, we talk to it through tx_writer
     let (tx_writer, rx_writer) = unbounded_channel();
-    tokio::spawn(client_writer(write_half, rx_writer));
+    let mut writer_task = tokio::spawn(client_writer(write_half, rx_writer));
 
     let mut lines = BufReader::new(read_half).lines();
     let mut tx_game: Option<UnboundedSender<Move>> = None;  // where INPUTs go, Some once we matchmake
     let mut my_username: Option<String> = None;   // who matched as
     loop
     {
-        let next = lines.next_line().await;
+        let next = tokio::select! {
+            next = lines.next_line() => next,
+            _ = &mut writer_task => break,
+        };
         let line = match next {
             Ok(Some(line)) => line,
             Ok(None) => break,
@@ -141,7 +144,9 @@ async fn client_manager(connection: TcpStream, state: SharedState, tx_matchmaker
                 let _ = tx_writer.send(leaderboard_text(&players));
             }
             NetworkCmd::Matchmake(username) => {
-                if !try_mark_busy(&state, &username){
+                // The input receiver stays open while this connection is queued or playing.
+                if tx_game.as_ref().is_some_and(|sender| !sender.is_closed())
+                    || !try_mark_busy(&state, &username){
                     let _ = tx_writer.send("ERR".to_string());
                     continue;
                 }
@@ -154,7 +159,12 @@ async fn client_manager(connection: TcpStream, state: SharedState, tx_matchmaker
                     tx_client: tx_writer.clone(),
                     rx_inputs,
                 };
-                let _ = tx_matchmaker.send(MatchmakerMsg::Join(request));
+                if tx_matchmaker.send(MatchmakerMsg::Join(request)).is_err(){
+                    state.lock().unwrap().busy_players.remove(my_username.as_ref().unwrap());
+                    let _ = tx_writer.send("ERR".to_string());
+                    tx_game = None;
+                    my_username = None;
+                }
             }
             NetworkCmd::Input(action) => {
                 if let Some(sender) = &tx_game{
@@ -175,8 +185,9 @@ async fn client_manager(connection: TcpStream, state: SharedState, tx_matchmaker
     // if we get here the client is gone
     // tx_game gets dropped when this function ends, which tells a running game we left
     // if we were still sitting in the queue, ask the matchmaker to take us out
+    drop(tx_game);
     if let Some(username) = my_username{
-        let _ = tx_matchmaker.send(MatchmakerMsg::Leave(username));
+        let _ = tx_matchmaker.send(MatchmakerMsg::Leave { username, tx_client: tx_writer });
     }
 }
 
@@ -234,18 +245,33 @@ async fn matchmaker_manager(mut rx_matchmaker: UnboundedReceiver<MatchmakerMsg>,
                         let username = request.username.clone();
                         waiting.join(request, &username, elo);
                     }
-                    MatchmakerMsg::Leave(username) =>
+                    MatchmakerMsg::Leave { username, tx_client } =>
                     {
                         // only matters if they're still waiting
                         // (if they're in a game, simulate_game notices on its own)
-                        if waiting.leave(&username).is_some(){
-                            state.lock().unwrap().busy_players.remove( &username );
-                        }
+                        waiting.retain(|entry| {
+                            let remove = entry.username == username
+                                && entry.handle.tx_client.same_channel(&tx_client);
+                            if remove {
+                                state.lock().unwrap().busy_players.remove(&entry.username);
+                            }
+                            !remove
+                        });
                     }
                 }
             }
             _ = retry.tick() => {}
         }
+
+        // Drop disconnected requests before they can become a match/forfeit.
+        waiting.retain(|entry| {
+            let connected = !entry.handle.rx_inputs.is_closed()
+                && !entry.handle.tx_client.is_closed();
+            if !connected {
+                state.lock().unwrap().busy_players.remove(&entry.username);
+            }
+            connected
+        });
 
         // start as many games as possible
         while let Some(pair) = waiting.next_match() {
@@ -364,9 +390,12 @@ async fn simulate_game(mut player_one: MatchRequest, mut player_two: MatchReques
         state.active_games.remove(&player_one.username);
         state.active_games.remove(&player_two.username);
         state.leaderboard_dirty = true;
+        // Release the connection's matchmaking guard before sending GAMEOVER.
+        player_one.rx_inputs.close();
+        player_two.rx_inputs.close();
+        let _ = player_one.tx_client.send(format_client_cmd(ClientCmd::Gameover(p1_result)));
+        let _ = player_two.tx_client.send(format_client_cmd(ClientCmd::Gameover(p2_result)));
     } // lock released before we do .await below
-    let _ = player_one.tx_client.send(format_client_cmd(ClientCmd::Gameover(p1_result)));
-    let _ = player_two.tx_client.send(format_client_cmd(ClientCmd::Gameover(p2_result)));
 
     // Trace: wire seed, player zero's applied moves, player one's applied moves.
     if let Some(dir) = &config.trace_dir

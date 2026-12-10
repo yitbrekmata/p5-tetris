@@ -144,6 +144,7 @@ impl Server {
             Self::accept_clients(&listener, &mut clients, &mut lobby);
             Self::poll_clients(&mut clients, &mut games, &mut lobby);
             Self::poll_games(&mut clients, &mut games, &mut lobby);
+            Self::match_players(&mut clients, &mut games, &mut lobby);
             // Keep persistence in the parent process; no extra threads are needed.
             if Instant::now() >= next_save {
                 if lobby.leaderboard_dirty {
