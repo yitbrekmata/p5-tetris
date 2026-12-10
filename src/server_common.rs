@@ -1,0 +1,277 @@
+// Types and helpers shared by the thread-based and process-based servers (and the client).
+// Nothing in here depends on how the server achieves concurrency.
+use std::io;
+use std::io::{BufRead, BufReader, BufWriter, Error, ErrorKind, Write};
+use std::net::TcpStream;
+use std::collections::HashMap;
+use serde::{Serialize, Deserialize};
+use std::time::{Duration, Instant};
+
+use crate::game_engine::Move;
+
+const STARTING_ELO: f64 = 1000.0;
+const ELO_K: f64 = 32.0;
+
+// messages the server sends to a client over TCP
+#[derive(Clone)]
+pub enum ClientCmd{
+    Gameover(String),
+    Gamestarted(u8, [u8; 16]),
+    Queueing,
+    Frame(usize, Move, Move),
+    Leaderboard(String),
+    OK,
+    Err
+}
+
+// messages a client sends to the server over TCP
+pub enum NetworkCmd{
+    Matchmake(String),
+    Register(String),
+    Input(Move),
+    Leaderboard,
+    Ignore
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PlayerStats{
+    pub elo: f64,
+    pub wins: u32,
+    pub losses: u32,
+    pub draws: u32,
+}
+
+pub type Leaderboard = HashMap<String, PlayerStats>;
+
+// loss = 0, win = 1, draw = 2
+pub struct GameResult{
+    pub win: i8,
+    pub ticks: usize
+}
+
+pub struct GameConnection<'a>{
+    pub player_id: u8,
+    pub seed: [u8; 16],
+    pub connection: &'a mut BufReader<TcpStream>
+}
+
+pub fn format_seed(seed: [u8; 16]) -> String{
+    u128::from_le_bytes(seed).to_string()
+}
+
+pub fn parse_seed(text: &str) -> io::Result<[u8; 16]>{
+    let seed: u128 = text.parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    Ok(seed.to_le_bytes())
+}
+
+// reads a single line from the connection
+pub fn read_line(connection: &mut BufReader<TcpStream>) -> io::Result<String>{
+    let mut buf = String::new();
+    let bytes = connection.read_line(&mut buf)?;
+
+    if bytes == 0{
+        return Err(Error::new(ErrorKind::UnexpectedEof, "Unexpectedly reached eof"));
+    }
+
+    return Ok(buf.trim_end().to_string());
+}
+
+// sends specified message over the connection
+pub fn send_line(connection: &mut BufWriter<TcpStream>, message: &str) -> io::Result<()>{
+    connection.write_all(format!("{message}\n").as_bytes())?;
+    connection.flush()?;
+    Ok(())
+}
+
+// reads TCP connection by a single line and returns the appropriate network command a server can recieve.
+// if there is some malformed input the method returns an Ignore enum for the server to handle
+
+pub fn parse_server_tcp(connection: &mut BufReader<TcpStream>) -> io::Result<NetworkCmd>{
+    let line = read_line(connection)?;
+    println!("{}", line);
+    Ok(parse_client_command(&line))
+}
+
+pub fn leaderboard_text(players: &Leaderboard) -> String{
+    let mut rows: Vec<(String, PlayerStats)> = Vec::new();
+    {
+        for (name, stats) in players.iter(){
+            rows.push((name.clone(), stats.clone()));
+        }
+
+    }
+
+    rows.sort_by(|a, b| {
+        if a.1.elo > b.1.elo{
+            std::cmp::Ordering::Less  // a > b
+        }
+        else if a.1.elo < b.1.elo {
+            std::cmp::Ordering::Greater // b > a
+        }
+        else{
+            a.0.cmp(&b.0) // b = a, cmp using names
+        }
+    });
+
+    let mut text = format!("LEADERBOARD {}", rows.len());
+    for i in 0..rows.len(){
+        let name = &rows[i].0;
+        let stats =  &rows[i].1;
+        let rank = i + 1;
+        let elo = stats.elo.round() as i64;
+        text += &format!( "\n{} {} {} {} {} {}", rank, name, elo, stats.wins, stats.losses, stats.draws);
+    }
+    return text;
+}
+
+pub fn update_elo(players: &mut Leaderboard, p1_name: &str, p2_name: &str, winner: i8){
+    // have to copy the old stats first
+    let p1_old = match players.get(p1_name){
+        Some(stats) => stats.clone(),
+        None => return,
+    };
+    let p2_old = match players.get(p2_name){
+        Some(stats) => stats.clone(),
+        None => return,
+    };
+
+    let p1_score;
+    let p2_score;
+    if winner == 1{ //p1 won
+        p1_score = 1.0;
+        p2_score = 0.0;
+    }
+
+    else if winner == 2 { // p2 won
+        p1_score = 0.0;
+        p2_score = 1.0;
+    }
+    else
+    { // draw
+        p1_score = 0.5;
+        p2_score = 0.5;
+    }
+
+    let p1_expected = 1.0 / (1.0 +  f64::powf(10.0, ( p2_old.elo - p1_old.elo )/ 400.0) );
+    let p2_expected = 1.0 / (1.0 +  f64::powf(10.0, ( p1_old.elo - p2_old.elo )/ 400.0) );
+
+    // player one
+    if let Some(stats) = players.get_mut(p1_name){
+        stats.elo = p1_old.elo + ELO_K * (p1_score - p1_expected);
+        if winner == 1{
+            stats.wins += 1;
+        }
+        else if winner == 2{
+            stats.losses += 1;
+        }
+        else{
+            stats.draws += 1;
+        }
+    }
+
+    // p2
+    if let Some(stats) = players.get_mut(p2_name)
+    {
+        stats.elo = p2_old.elo + ELO_K * (p2_score - p2_expected);
+        if winner == 2{
+            stats.wins += 1;
+        }
+        else if winner == 1{
+            stats.losses += 1;
+        }
+        else{
+            stats.draws += 1;
+        }
+    }
+}
+
+pub fn register(state: &mut Leaderboard, username: &str) -> String{
+    if username.len() == 0 || username.len() > 32 || !username.is_ascii(){ // check for legnth, ascii chars
+        return "ERR".to_string();
+    }
+    if state.contains_key(username){ 
+        return "ERR".to_string();
+    }
+    let new_player = PlayerStats{ elo: STARTING_ELO, wins: 0, losses: 0, draws: 0 }; // defualt vals for stats
+    state.insert(username.to_string(), new_player);
+    return "OK".to_string();
+}
+
+pub fn format_client_cmd(cmd: ClientCmd) -> String {
+    match cmd {
+        ClientCmd::Gameover(result) => format!("GAMEOVER {}", result),
+        ClientCmd::Gamestarted(frame, seed) => format!("GAME_START {} {}", frame, format_seed(seed)),
+        ClientCmd::Frame(frame, p1, p2) => format!("FRAME {} {:?} {:?}", frame, p1, p2),
+        ClientCmd::Queueing => "QUEUING".to_string(),
+        ClientCmd::Err => "ERR".to_string(),
+        ClientCmd::OK => "OK".to_string(),
+        ClientCmd::Leaderboard(board) => board,
+    }
+}
+
+pub fn outcome_for(win: i8, player: usize) -> String {
+    match win {
+        0 => "DRAW",
+        w if w as usize == player + 1 => "WIN",
+        _ => "LOSS",
+    }.to_string()
+}
+
+pub fn parse_client_command(line: &str) -> NetworkCmd{
+    let mut tokens = line.split_whitespace();
+
+    match tokens.next() {
+        Some("INPUT") => {
+            match tokens.next().and_then(|s| s.parse().ok()) {
+                Some(action) => NetworkCmd::Input(action),
+                None => NetworkCmd::Ignore,
+            }
+        }
+
+        Some("MATCHMAKE") => {
+            match tokens.next() {
+                Some(username) => {
+                    NetworkCmd::Matchmake(username.to_string())
+                }
+                None => NetworkCmd::Ignore,
+            }
+        }
+
+        Some("LEADERBOARD") => NetworkCmd::Leaderboard,
+
+        Some("REGISTER") => {
+            match tokens.next(){
+                Some(username) => {
+                    NetworkCmd::Register(username.to_string())
+                }
+                None => NetworkCmd::Ignore,
+            }
+        }
+
+        _ => NetworkCmd::Ignore,
+    }
+}
+
+pub fn tick_stats_text(tick_times: &[Instant], tick_duration: Duration) -> String{
+    let mut text = String::new();
+    for k in 1..tick_times.len(){
+        let interval = tick_times[k].duration_since(tick_times[k - 1]).as_micros();
+        let elapsed = tick_times[k].duration_since(tick_times[0]).as_micros();
+        let expected = tick_duration.as_nanos() * k as u128 / 1000;
+        let lateness = elapsed as i128 - expected as i128;
+        text += &format!("{} {} {}\n", k, interval, lateness);
+    }
+    text
+}
+
+pub fn trace_text(player_one: &str, player_two: &str) -> String{
+    format!("{}\n{}\n", player_one, player_two)
+}
+
+pub fn serialize_leaderboard(players: &Leaderboard) -> io::Result<String>{
+    serde_json::to_string(players).map_err(io::Error::other)
+}
+
+pub fn deserialize_leaderboard(text: &str) -> io::Result<Leaderboard>{
+    serde_json::from_str(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}

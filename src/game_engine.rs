@@ -3,7 +3,6 @@ use crate::game_board::GameBoard;
 use crate::randomizer::{BagRandomizer, RngAlgorithm};
 use rand::SeedableRng;
 use std::collections::VecDeque;
-use crate::parser::{fetch_board_config, fetch_moves, fetch_tetrominoes, fetch_wall_kicks};
 use crate::piece::{Piece, Tetromino, Point, KickType, KickOffsets};
 use crate::piece::RotationCmd;
 use serde::{Deserialize, Serialize};
@@ -126,12 +125,12 @@ pub struct GameEngine {
 impl GameEngine  {
     // Instantiates a parser, gameboard, randomizer_bag
     pub fn new(file_name: &str) -> Self{
-        let game_config = GameConfig::new(fetch_board_config(), fetch_tetrominoes(), fetch_wall_kicks()); 
+        let game_config = crate::parser::fetch_game_config(file_name).expect("couldn't load resources");
         Self::from_config(game_config)
     }
 
-    pub fn new_with_seed(_file_name: &str, seed: [u8; 16]) -> Self{
-        let mut game_config = GameConfig::new(fetch_board_config(), fetch_tetrominoes(), fetch_wall_kicks());
+    pub fn new_with_seed(file_name: &str, seed: [u8; 16]) -> Self{
+        let mut game_config = crate::parser::fetch_game_config(file_name).expect("couldn't load resources");
         game_config.board.random_seed = seed;
         Self::from_config(game_config)
     }

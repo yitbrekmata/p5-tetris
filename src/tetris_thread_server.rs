@@ -2,21 +2,28 @@ use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind::UnexpectedEof;
 use std::net::{TcpListener, TcpStream};
 use std::io;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::thread;
 use std::sync::{Mutex, Arc};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel};
 use crate::game_engine::{self, GameEngine};
-use std::time::{Instant, Duration};
+use std::time::{Instant, Duration, SystemTime, UNIX_EPOCH};
 
 use crate::game_engine::Move;
-use crate::common::{ClientCmd, NetworkCmd, PlayerStats, send_line, parse_server_tcp, format_seed};
+use crate::server_common::{ClientCmd, NetworkCmd, Leaderboard, send_line, parse_server_tcp,
+    register, update_elo, leaderboard_text, format_client_cmd, outcome_for,
+    tick_stats_text, trace_text, serialize_leaderboard, deserialize_leaderboard};
 
 const LEADERBOARD_FILE: &str = "thread/leaderboard.json";
-const STARTING_ELO: f64 = 1000.0;
-const ELO_K: f64 = 32.0;
 
-type Leaderboard = HashMap<String, PlayerStats>;
+#[derive(Clone)]
+pub struct ThreadServerConfig{
+    pub port: u16,
+    pub resources: String,
+    pub trace_dir: Option<String>,
+    pub tick_stats: Option<String>,
+    pub max_game_ticks: usize,
+}
 
 // Own the usernames so results can be sent to another thread.
 pub struct GameResult{
@@ -30,7 +37,7 @@ pub enum ServerCmd{
     Matchmake(MatchRequest), 
     Input(Move),
     GetLeaderboard(Sender<ClientCmd>),
-    UpdateLeaderboard(GameResult, Sender<u8>),
+    UpdateLeaderboard(GameResult, Sender<io::Result<()>>),
     Register(String, Sender<ClientCmd>),
     IsRegistered(String, Sender<bool>),
 }
@@ -64,7 +71,6 @@ pub struct Server{
 
 // method to run an actual game across network (will be spawned to run in a thread)
 
-
 // main thread listens for connections 
 // connects then spins up a thread that handles connection with that client and listens for specific commands 
 
@@ -78,19 +84,33 @@ impl Server{
     // listens for connections to the server and spins up threads to handle 
     // each client has a channel to send the main server requests to update the leaderboard 
     // and add a client to the queue for matchmaking. 
-    pub fn main_server(server_addr: &str) -> io::Result<()> {
-        let listener = TcpListener::bind(server_addr)?; 
+    pub fn main_server(config: ThreadServerConfig) -> io::Result<()> {
+        if config.max_game_ticks == 0{
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "max-game-ticks must be greater than zero"));
+        }
+        let leaderboard = load_leaderboard(LEADERBOARD_FILE)?;
+        save_leaderboard(&leaderboard, LEADERBOARD_FILE, "startup")?;
+        crate::parser::fetch_game_config(&config.resources)?;
+        if let Some(dir) = &config.trace_dir{
+            std::fs::create_dir_all(dir)?;
+        }
+        if let Some(dir) = &config.tick_stats{
+            std::fs::create_dir_all(dir)?;
+        }
+        let listener = TcpListener::bind(("0.0.0.0", config.port))?;
 
         let (leaderboard_tx, leaderboard_rx) = channel(); 
         let (matchmaker_tx, matchmaker_rx) = channel(); 
 
         let leaderboard_tx_1 = leaderboard_tx.clone();
         thread::spawn(move ||{
-            Self::leaderboard_manager(leaderboard_rx); 
+            let _ = Self::leaderboard_manager(leaderboard_rx, leaderboard);
         });
 
         thread::spawn(move ||{
-            Self::matchmaker_manager(matchmaker_rx, leaderboard_tx_1); 
+            if let Err(error) = Self::matchmaker_manager(matchmaker_rx, leaderboard_tx_1, config){
+                eprintln!("matchmaker stopped: {error}");
+            }
         });
 
         loop{
@@ -119,9 +139,7 @@ impl Server{
     }
 
     // listens on rx for commands to update the state of the server (match make, leaderboard)
-    pub fn leaderboard_manager(rx: Receiver<ServerCmd>) -> io::Result<()> {
-        let mut leaderboard = load_leaderboard();
-
+    pub fn leaderboard_manager(rx: Receiver<ServerCmd>, mut leaderboard: Leaderboard) -> io::Result<()> {
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 ServerCmd::GetLeaderboard(tx) => {
@@ -141,18 +159,15 @@ impl Server{
                         result.win,
                     );
 
-                    if let Err(error) = save_leaderboard(&leaderboard, "") {
-                        eprintln!("could not save leaderboard after game: {error}");
-                    }
-
-                    let _ = tx.send(1);
+                    let saved = save_leaderboard(&leaderboard, LEADERBOARD_FILE, "");
+                    let _ = tx.send(saved);
                 }
 
                 ServerCmd::Register(username, tx) => {
                     let response = register(&mut leaderboard, &username); 
                     
                     if response == "OK"{
-                        if let Err(error) = save_leaderboard(&leaderboard, "tmp") {
+                        if let Err(error) = save_leaderboard(&leaderboard, LEADERBOARD_FILE, "tmp") {
                             leaderboard.remove(&username);
                             eprintln!("could not save new registration: {error}");
                             let _ = tx.send(ClientCmd::Err);
@@ -231,15 +246,7 @@ impl Server{
         let mut writer = BufWriter::new(connection);
 
         for cmd in rx {
-            let line = match cmd {
-                ClientCmd::Gameover(result) => format!("GAMEOVER {}", result),
-                ClientCmd::Gamestarted(frame, seed) => format!("GAME_START {} {}", frame, format_seed(seed)),
-                ClientCmd::Frame(frame, p1, p2) => format!("FRAME {} {:?} {:?}", frame, p1, p2),
-                ClientCmd::Queueing => "QUEUING".to_string(),
-                ClientCmd::Err => "ERR".to_string(),
-                ClientCmd::OK => "OK".to_string(),
-                ClientCmd::Leaderboard(board) => board,
-            };
+            let line = format_client_cmd(cmd);
             if send_line(&mut writer, &line).is_err() {
                 *shared_state.lock().unwrap() = ClientState::Disconnected; 
                 break;
@@ -248,9 +255,11 @@ impl Server{
     }
 
     // listens on rx for requests to matchmake. 
-    pub fn matchmaker_manager(rx: Receiver<ServerCmd>, leaderboard_tx: Sender<ServerCmd>) -> io::Result<()>{
+    pub fn matchmaker_manager(rx: Receiver<ServerCmd>, leaderboard_tx: Sender<ServerCmd>, config: ThreadServerConfig) -> io::Result<()>{
         let mut clients: HashMap<String, Arc<Mutex<ClientState>>> = HashMap::new();
         let mut waiting: VecDeque<MatchRequest> = VecDeque::new();
+        let start_time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
+        let mut game_count = 0;
 
         loop{
             for _ in 0..waiting.len(){
@@ -372,8 +381,13 @@ impl Server{
                 };
 
                 let leaderboard_tx = leaderboard_tx.clone();
+                let config = config.clone();
+                game_count += 1;
+                let game_id = format!("{}-{}", start_time, game_count);
                 thread::spawn(move ||{
-                    let _ = Self::simulate_game(p1, p2, leaderboard_tx);
+                    if let Err(error) = Self::simulate_game(p1, p2, leaderboard_tx, config, game_id){
+                        eprintln!("game failed: {error}");
+                    }
                 });
             }
         }
@@ -382,18 +396,26 @@ impl Server{
     }
 
     // a single thread runs this
-    pub fn simulate_game(player_one: ClientConnection, player_two: ClientConnection, leaderboard_tx: Sender<ServerCmd>) -> io::Result<()>{
+    pub fn simulate_game(player_one: ClientConnection, player_two: ClientConnection, leaderboard_tx: Sender<ServerCmd>, config: ThreadServerConfig, game_id: String) -> io::Result<()>{
         let mut frame: usize = 0; 
-        let seed = crate::parser::fetch_board_config().random_seed;
-        let mut engines = [GameEngine::new_with_seed("", seed), GameEngine::new_with_seed("", seed)];
+        let game_config = crate::parser::fetch_game_config(&config.resources)?;
+        let seed = game_config.board.random_seed;
+        let mut engines = [
+            GameEngine::new_with_seed(&config.resources, seed),
+            GameEngine::new_with_seed(&config.resources, seed),
+        ];
+        let mut player_one_trace = String::new();
+        let mut player_two_trace = String::new();
         let _ = player_one.tx_client.send(ClientCmd::Gamestarted(0, seed));
         let _ = player_two.tx_client.send(ClientCmd::Gamestarted(1, seed));
         let tick_duration = Duration::from_secs_f64(1.0 / 60.0); 
         let mut next_tick = Instant::now(); 
+        let mut tick_times = Vec::new();
 
         let mut result = None; 
 
         loop{
+            let tick_time = Instant::now();
             let mut player_one_move = Move::E; 
             let mut player_two_move = Move::E; 
             
@@ -431,7 +453,14 @@ impl Server{
                 }
             }
 
+            if config.tick_stats.is_some(){
+                tick_times.push(tick_time);
+            }
             game_engine::advance_multiplayer_frame(&mut engines, &[Some(player_one_move), Some(player_two_move)], frame);
+            if config.trace_dir.is_some(){
+                player_one_trace += &format!("{:?}", player_one_move);
+                player_two_trace += &format!("{:?}", player_two_move);
+            }
 
             let frame_desc = ClientCmd::Frame(frame, player_one_move, player_two_move); 
             let res_player1_client = player_one.tx_client.send(frame_desc.clone());
@@ -444,6 +473,15 @@ impl Server{
             frame += 1; 
             if game_engine::check_multiplayer_over(&mut engines) >= 0{
                 break; 
+            }
+            if frame >= config.max_game_ticks{
+                result = Some(GameResult{
+                    p1_username: player_one.username.clone(),
+                    p2_username: player_two.username.clone(),
+                    win: 0,
+                    ticks: frame,
+                });
+                break;
             }
             next_tick += tick_duration; 
             thread::sleep(next_tick.saturating_duration_since(Instant::now()));
@@ -461,171 +499,87 @@ impl Server{
 
         let result = result.unwrap(); 
 
-        let mut player_one_msg = "WIN"; 
-        let mut player_two_msg = "LOSE"; 
+        let player_one_msg = outcome_for(result.win, 0);
+        let player_two_msg = outcome_for(result.win, 1);
 
-        if result.win == 2{
-            player_two_msg = "WIN";
-            player_one_msg = "LOSE"; 
+        // Send to leaderboard, recieve ack
+        let (ack_tx, ack_rx) = channel();
+        if leaderboard_tx.send(ServerCmd::UpdateLeaderboard(result, ack_tx)).is_err(){
+            eprintln!("leaderboard manager disconnected");
         }
-        if result.win == 0{
-            player_one_msg = "DRAW"; 
-            player_two_msg = "DRAW"; 
+        else{
+            match ack_rx.recv(){
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("could not save game result: {error}"),
+                Err(error) => eprintln!("leaderboard acknowledgement failed: {error}"),
+            }
         }
 
-        // Send to leaderboard, recieve ack 
-        let (ack_tx, ack_rx) = channel(); 
-        leaderboard_tx.send(ServerCmd::UpdateLeaderboard(result, ack_tx));
-        ack_rx.recv();
+        if let Some(dir) = &config.trace_dir{
+            if let Err(error) = write_trace(dir, &game_id, &player_one_trace, &player_two_trace){
+                eprintln!("could not save game trace: {error}");
+            }
+        }
+        if let Some(dir) = &config.tick_stats{
+            if let Err(error) = write_tick_stats(dir, &game_id, &tick_times, tick_duration){
+                eprintln!("could not save tick stats: {error}");
+            }
+        }
 
         {
             let mut state = player_one.client_state.lock().unwrap();
             if !matches!(&*state, ClientState::Disconnected){
                 *state = ClientState::Connected;
             }
-            let _ = player_one.tx_client.send(ClientCmd::Gameover(player_one_msg.to_string()));
+            let _ = player_one.tx_client.send(ClientCmd::Gameover(player_one_msg));
         }
         {
             let mut state = player_two.client_state.lock().unwrap();
             if !matches!(&*state, ClientState::Disconnected){
                 *state = ClientState::Connected;
             }
-            let _ = player_two.tx_client.send(ClientCmd::Gameover(player_two_msg.to_string()));
+            let _ = player_two.tx_client.send(ClientCmd::Gameover(player_two_msg));
         }
 
         Ok(())
     } 
 }
 
-fn load_leaderboard() -> Leaderboard {
-    let file_contents = match std::fs::read_to_string(LEADERBOARD_FILE) {
+fn load_leaderboard(path: &str) -> io::Result<Leaderboard> {
+    let file_contents = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(_) => return HashMap::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error),
     };
 
-    match serde_json::from_str(&file_contents) {
-        Ok(players) => return players,
-        Err(_) => return HashMap::new(),
-    }
+    deserialize_leaderboard(&file_contents)
 }
 
-fn leaderboard_text(players: &Leaderboard) -> String{
-    let mut rows: Vec<(String, PlayerStats)> = Vec::new(); // copy everything out so we let go of the lock quickly
-    {
-        for (name, stats) in players.iter(){
-            rows.push((name.clone(), stats.clone()));
-        }
-
-    } //relase lock by this pt
-
-    rows.sort_by(|a, b| {
-        if a.1.elo > b.1.elo{
-            std::cmp::Ordering::Less  // a > b
-        }
-        else if a.1.elo < b.1.elo {
-            std::cmp::Ordering::Greater // b > a
-        }
-        else{
-            a.0.cmp(&b.0) // b = a, cmp using names
-        }
-    });
-
-
-    let mut text = format!("LEADERBOARD {}", rows.len());
-    for i in 0..rows.len(){
-        let name = &rows[i].0;
-        let stats =  &rows[i].1;
-        let rank = i + 1;
-        let elo = stats.elo.round() as i64;
-        text += &format!( "\n{} {} {} {} {} {}", rank, name, elo, stats.wins, stats.losses, stats.draws);
-    }
-    return text;
+fn write_trace(dir: &str, game_id: &str, player_one: &str, player_two: &str) -> io::Result<()>{
+    let path = std::path::Path::new(dir).join(format!("{}.txt", game_id));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(trace_text(player_one, player_two).as_bytes())
 }
 
-fn save_leaderboard(players: &Leaderboard, temp_name: &str) -> io::Result<()> {
-    let json = serde_json::to_string(players).map_err(io::Error::other)?;
+fn write_tick_stats(dir: &str, game_id: &str, tick_times: &[Instant], tick_duration: Duration) -> io::Result<()>{
+    let text = tick_stats_text(tick_times, tick_duration);
 
-    if let Some(parent) = std::path::Path::new(LEADERBOARD_FILE).parent() {
-        std::fs::create_dir_all(parent)?;
+    let path = std::path::Path::new(dir).join(format!("{}.txt", game_id));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(text.as_bytes())
+}
+
+fn save_leaderboard(players: &Leaderboard, path: &str, temp_name: &str) -> io::Result<()> {
+    let json = serialize_leaderboard(players)?;
+
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty(){
+            std::fs::create_dir_all(parent)?;
+        }
     }
 
-    let temp_path = format!("{}.{}.tmp", LEADERBOARD_FILE, temp_name);
+    let temp_path = format!("{}.{}.tmp", path, temp_name);
 
     std::fs::write(&temp_path, json)?;
-    std::fs::rename(&temp_path, LEADERBOARD_FILE)
-}
-
-fn update_elo(players: &mut Leaderboard, p1_name: &str, p2_name: &str, winner: i8){
-    // have to copy the old stats first
-    let p1_old = match players.get(p1_name){
-        Some(stats) => stats.clone(),
-        None => return,
-    };
-    let p2_old = match players.get(p2_name){
-        Some(stats) => stats.clone(),
-        None => return,
-    };
-
-    let p1_score;
-    let p2_score;
-    if winner == 1{ //p1 won
-        p1_score = 1.0;
-        p2_score = 0.0;
-    }
-
-
-    else if winner == 2 { // p2 won
-        p1_score = 0.0;
-        p2_score = 1.0;
-    }
-    else
-    { // draw
-        p1_score = 0.5;
-        p2_score = 0.5;
-    }
-
-    let p1_expected = 1.0 / (1.0 +  f64::powf(10.0, ( p2_old.elo - p1_old.elo )/ 400.0) );
-    let p2_expected = 1.0 / (1.0 +  f64::powf(10.0, ( p1_old.elo - p2_old.elo )/ 400.0) );
-
-    // player one
-    if let Some(stats) = players.get_mut(p1_name){
-        stats.elo = p1_old.elo + ELO_K * (p1_score - p1_expected);
-        if winner == 1{
-            stats.wins += 1;
-        }
-        else if winner == 2{
-            stats.losses += 1;
-        }
-        else{
-            stats.draws += 1;
-        }
-    }
-
-    // p2
-    if let Some(stats) = players.get_mut(p2_name)
-    {
-        stats.elo = p2_old.elo + ELO_K * (p2_score - p2_expected);
-        if winner == 2{
-            stats.wins += 1;
-        }
-        else if winner == 1{
-            stats.losses += 1;
-        }
-        else{
-            stats.draws += 1;
-        }
-    }
-}
-
-
-fn register(state: &mut Leaderboard, username: &str) -> String{
-    if username.len() == 0 || username.len() > 32 || !username.is_ascii(){ // check for legnth, ascii chars
-        return "ERR".to_string();
-    }
-    if state.contains_key(username){ 
-        return "ERR".to_string();
-    }
-    let new_player = PlayerStats{ elo: STARTING_ELO, wins: 0, losses: 0, draws: 0 }; // defualt vals for stats
-    state.insert(username.to_string(), new_player);
-    return "OK".to_string();
+    std::fs::rename(&temp_path, path)
 }

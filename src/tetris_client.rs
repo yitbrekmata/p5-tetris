@@ -1,4 +1,4 @@
-use crate::common::{Leaderboard, GameConnection, GameResult, parse_seed};
+use crate::server_common::{GameConnection, parse_seed};
 use crate::bot::{MultiPlayerBot};
 use std::io;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,10 +29,14 @@ impl Client {
     Ok(())
   }
 
-  pub fn register(server_addr: &str, username: &str) -> io::Result<Self>{
+  pub fn connect(server_addr: &str, username: &str) -> io::Result<Self>{
     let connection = TcpStream::connect(server_addr)?;
-    let mut client = Client{username: String::from(username), connection: BufReader::new(connection)}; 
-    
+    Ok(Client{username: String::from(username), connection: BufReader::new(connection)})
+  }
+
+  pub fn register(server_addr: &str, username: &str) -> io::Result<Self>{
+    let mut client = Self::connect(server_addr, username)?;
+
     client.send_line(&format!("REGISTER {}", username))?;
     let msg = client.read_line()?;
 
@@ -72,18 +76,23 @@ impl Client {
     } 
   }
 
-  pub fn leaderboard(&mut self) -> io::Result<Leaderboard>{
+  pub fn leaderboard(&mut self) -> io::Result<String>{
     // make writes more tolerant to network errors by checking # bytes written
     self.send_line("LEADERBOARD")?;
 
     let msg = self.read_line()?; 
 
-    let num_bots: usize = msg.rsplit(' ').next().unwrap().parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    let mut fields = msg.split_whitespace();
+    if fields.next() != Some("LEADERBOARD"){
+        return Err(Error::new(ErrorKind::InvalidData, "Invalid leaderboard response"));
+    }
+    let num_bots: usize = fields.next().unwrap_or("").parse().map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
 
-    let mut leaderboard = Leaderboard{leaderboard: Vec::new()};
-    while leaderboard.leaderboard.len() < num_bots{
+    let mut leaderboard = msg;
+    for _ in 0..num_bots{
         let record = self.read_line()?; 
-        leaderboard.leaderboard.push(record);
+        leaderboard += "\n";
+        leaderboard += &record;
     }
 
     Ok(leaderboard)
@@ -93,6 +102,8 @@ impl Client {
 impl<'a> GameConnection<'a> {
   pub fn play<B: MultiPlayerBot>(mut self, mut bot: B) -> io::Result<()>{
     bot.start_game(self.player_id, self.seed);
+    let next_move = bot.get_move();
+    self.send_line(&format!("INPUT {:?}", next_move))?;
     // let mut result = GameResult{ticks: 0, win: -1};
 
     loop{
@@ -114,7 +125,7 @@ impl<'a> GameConnection<'a> {
                 // get next move from bot
                 // send move to server
                 let next_move = bot.get_move(); 
-                self.send_line(&format!("INPUT {:?}", next_move));
+                self.send_line(&format!("INPUT {:?}", next_move))?;
             }
             Some("GAMEOVER") => {
                 // change result to win/lose 
@@ -148,7 +159,7 @@ impl<'a> GameConnection<'a> {
 
   fn send_line(&mut self, message: &str) -> io::Result<()>{
     self.connection.get_mut().write_all(format!("{message}\n").as_bytes())?;
-    self.connection.get_mut().flush();
+    self.connection.get_mut().flush()?;
     Ok(())
   }
    

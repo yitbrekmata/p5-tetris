@@ -8,8 +8,8 @@ use std::thread; // only used for thread::sleep, no threads are spawned
 use std::time::{Duration, Instant};
 
 use crate::game_engine::{self, GameEngine, Move};
-use crate::common::{read_line, send_line, parse_server_tcp, format_seed};
-pub use crate::common::{ClientCmd, NetworkCmd, Leaderboard, GameResult};
+use crate::server_common::{read_line, send_line, parse_server_tcp, format_client_cmd, outcome_for};
+pub use crate::server_common::{ClientCmd, NetworkCmd, Leaderboard, GameResult};
 
 // When this environment variable is set, main_server runs as a game child process instead of as
 // the main server. The parent sets it when it re-launches its own executable for a game.
@@ -199,6 +199,8 @@ impl Server {
         let port = control.local_addr()?.port();
 
         let mut child = Command::new(env::current_exe()?)
+            .arg("--mode")
+            .arg("multi-process")
             .env(GAME_PORT_ENV, port.to_string())
             .stdin(Stdio::null())
             .spawn()?;
@@ -389,26 +391,4 @@ fn split_stream(stream: TcpStream) -> io::Result<(BufReader<TcpStream>, BufWrite
     stream.set_nonblocking(false)?;
     let writer = BufWriter::new(stream.try_clone()?);
     Ok((BufReader::new(stream), writer))
-}
-
-// same formatting as the thread server's client_writer
-fn format_client_cmd(cmd: ClientCmd) -> String {
-    match cmd {
-        ClientCmd::Gameover(result) => format!("GAMEOVER {}", result),
-        ClientCmd::Gamestarted(frame, seed) => format!("GAME_START {} {}", frame, format_seed(seed)),
-        ClientCmd::Frame(frame, p1, p2) => format!("FRAME {} {:?} {:?}", frame, p1, p2),
-        ClientCmd::Queueing => "QUEUING".to_string(),
-        ClientCmd::Err => "ERR".to_string(),
-        ClientCmd::OK => "OK".to_string(),
-        ClientCmd::Leaderboard(board) => format!("LEADERBOARD {:?}", board),
-    }
-}
-
-// win: 0 = draw, 1 = player one won, 2 = player two won (from check_multiplayer_over)
-fn outcome_for(win: i8, player: usize) -> String {
-    match win {
-        0 => "DRAW",
-        w if w as usize == player + 1 => "WIN",
-        _ => "LOSS",
-    }.to_string()
 }

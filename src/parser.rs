@@ -3,7 +3,26 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::fs;
 use crate::piece::{Point, Offset, KickType};
-use crate::game_engine::{Move, BoardConfig, TetrominoTable, KickTable};
+use crate::game_engine::{Move, BoardConfig, TetrominoTable, KickTable, GameConfig};
+use std::io;
+
+pub fn fetch_game_config(resources: &str) -> io::Result<GameConfig>{
+    let path = if resources.is_empty(){
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("resources")
+    }
+    else{
+        Path::new(resources).to_path_buf()
+    };
+
+    let board_text = fs::read_to_string(path.join("config.json"))?;
+    let pieces_text = fs::read_to_string(path.join("tetrominoes.json"))?;
+    let kicks_text = fs::read_to_string(path.join("wall_kicks.json"))?;
+
+    let board = serde_json::from_str(&board_text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let pieces = serde_json::from_str(&pieces_text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let kicks = serde_json::from_str(&kicks_text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(GameConfig::new(board, pieces, kicks))
+}
 
 fn read(file: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources").join(file);

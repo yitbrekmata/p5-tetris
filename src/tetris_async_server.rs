@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
@@ -9,11 +8,12 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::game_engine::{self, GameEngine, Move};
+use crate::server_common::{ClientCmd, NetworkCmd, Leaderboard, register, update_elo,
+    leaderboard_text, parse_client_command, format_client_cmd, outcome_for,
+    tick_stats_text, trace_text, serialize_leaderboard, deserialize_leaderboard};
 
 // CONSTANTS (adjustable)
 const TICK_MICROS: u64 = 16667;                     // one tick is 1/60 sec
-const STARTING_ELO: f64 = 1000.0;                   
-const ELO_K: f64 = 32.0;                            
 const LEADERBOARD_FILE: &str = "leaderboard.json";  
 
 #[derive(Clone)]
@@ -25,19 +25,8 @@ pub struct AsyncServerConfig{  //struct with everything from commandline
     pub max_game_ticks: usize,
 }
 
-
-// one row of the leaderboard
-//  soserde_json save it to a file and read it back, which is why we have serialize/deserialize
-#[derive(Clone, Serialize, Deserialize)]
-pub struct PlayerStats{
-    pub elo: f64,
-    pub wins: u32,
-    pub losses: u32,
-    pub draws: u32,
-}
-
 pub struct ServerState{
-    players: HashMap<String, PlayerStats>, // every bot
+    players: Leaderboard, // every bot
     busy_players: HashSet<String>, // bots that are either playing or in a game
     game_count: usize,              
     start_time: u64,       
@@ -56,7 +45,6 @@ pub enum MatchmakerMsg{
     Join(MatchRequest),
     Leave(String),  // distonected player, kick them
 }
-
 
 // main entry poiont
 // load the leaderboard, starts the matchmaker, then accepts clients forever
@@ -122,79 +110,46 @@ async fn client_manager(connection: TcpStream, state: SharedState, tx_matchmaker
             Ok(None) => break,
             Err(_) => break,
         };
-        let mut tokens = line.split_whitespace();
-        let command = tokens.next();
-
-        match command{
-            Some("REGISTER") => {
-                // no name given - empty name then register() says ERR
-                let username = match tokens.next(){
-                    Some(name) => name,
-                    None => "",
-                };
-                let reply = register(&state, username);
-
-                // save right away so a new bot survives a restart
+        match parse_client_command(&line){
+            NetworkCmd::Register(username) => {
+                let reply;
+                {
+                    let mut state = state.lock().unwrap();
+                    reply = register(&mut state.players, &username);
+                }
                 if reply == "OK"{
-                    let copy_of_players = state.lock().unwrap().players.clone();
+                    let players = state.lock().unwrap().players.clone();
                     let temp_name = format!("reg-{}", username);
-                    save_leaderboard(&copy_of_players, &temp_name).await;
+                    save_leaderboard(&players, &temp_name).await;
                 }
                 let _ = tx_writer.send(reply);
             }
-            Some("LEADERBOARD") => 
-            {
-                let text = leaderboard_text(&state);
-                let _ = tx_writer.send( text );
+            NetworkCmd::Leaderboard => {
+                let players = state.lock().unwrap().players.clone();
+                let _ = tx_writer.send(leaderboard_text(&players));
             }
-
-            Some("MATCHMAKE") => {
-                let username = match tokens.next(){
-                    Some(name) => name.to_string(),
-                    None => {
-                        let _ = tx_writer.send("ERR".to_string());
-                        continue;
-                    }
-                    };
-
-                //has to be registered, and can't already be queued or playing
+            NetworkCmd::Matchmake(username) => {
                 if !try_mark_busy(&state, &username){
                     let _ = tx_writer.send("ERR".to_string());
                     continue;
                 }
-
-                //brand new input channel for this game
                 let (tx_inputs, rx_inputs) = unbounded_channel();
                 tx_game = Some(tx_inputs);
                 my_username = Some(username.clone());
-                let _ = tx_writer.send("QUEUING".to_string());
-
-                //hand the matchmaker everything it needs to start a game with us
+                let _ = tx_writer.send(format_client_cmd(ClientCmd::Queueing));
                 let request = MatchRequest{
-                    username: username,
+                    username,
                     tx_client: tx_writer.clone(),
-                    rx_inputs: rx_inputs,
+                    rx_inputs,
                 };
                 let _ = tx_matchmaker.send(MatchmakerMsg::Join(request));
             }
-
-            Some("INPUT") => {
-                // turn the letter into a Move, junk letters become None and get ignored
-                let action = match tokens.next(){
-                    Some(letter) => letter.parse::<Move>().ok(),
-                    None => None,
-                };
-
-                // only forward it if it's a real move AND we're queued / in a game
-                if let Some(action) = action{
-                    if let Some(sender) = &tx_game {
-                        let _ = sender.send(action);
-                    }
-            }}
-
-            _ => {
-                // unknown command ->just ignore it
+            NetworkCmd::Input(action) => {
+                if let Some(sender) = &tx_game{
+                    let _ = sender.send(action);
+                }
             }
+            NetworkCmd::Ignore => {}
         }
     }
 
@@ -222,20 +177,6 @@ async fn client_writer(mut write_half: OwnedWriteHalf, mut rx_writer: UnboundedR
     }
 }
 
-// REGISTER <username>
-fn register(state: &SharedState, username: &str) -> String{
-    if username.len() == 0 || username.len() > 32 || !username.is_ascii(){ // check for legnth, ascii chars
-        return "ERR".to_string();
-    }
-    let mut state = state.lock().unwrap();
-    if state.players.contains_key(username){ // alr exists
-        return "ERR".to_string();
-    }
-    let new_player = PlayerStats{ elo: STARTING_ELO, wins: 0, losses: 0, draws: 0 }; // defualt vals for stats
-    state.players.insert(username.to_string(), new_player);
-    return "OK".to_string();
-}
-
 // marks a bot as busy
 // returns false if it isn't registered or it's alr busy
 fn try_mark_busy(state: &SharedState, username: &str) -> bool {
@@ -251,42 +192,6 @@ fn try_mark_busy(state: &SharedState, username: &str) -> bool {
     return true;
 }
 
-// builds the whole LEADERBOARD reply
-//highest elo first, if two bots have the same elo the one smaller name goes first alpahteically
-fn leaderboard_text(state: &SharedState) -> String{
-    let mut rows: Vec<(String, PlayerStats)> = Vec::new(); // copy everything out so we let go of the lock quickly
-    {
-        let state = state.lock().unwrap();
-        for (name, stats) in state.players.iter(){
-            rows.push((name.clone(), stats.clone()));
-        }
-
-    } //relase lock by this pt
-
-    rows.sort_by(|a, b| {
-        if a.1.elo > b.1.elo{
-            std::cmp::Ordering::Less  // a > b
-        }
-        else if a.1.elo < b.1.elo {
-            std::cmp::Ordering::Greater // b > a
-        }
-        else{
-            a.0.cmp(&b.0) // b = a, cmp using names
-        }
-    });
-
-
-    let mut text = format!("LEADERBOARD {}", rows.len());
-    for i in 0..rows.len(){
-        let name = &rows[i].0;
-        let stats =  &rows[i].1;
-        let rank = i + 1;
-        let elo = stats.elo.round() as i64;
-        text += &format!( "\n{} {} {} {} {} {}", rank, name, elo, stats.wins, stats.losses, stats.draws);
-    }
-    return text;
-}
-
 // Matchmaker task holds the waiting players and pairs them up
 // currently FIFO: as soon as 2 are waiting, the 2 oldest play
 // TODO FOR PART 5 : make this better, i.e pair the closest elo and allow a bigger elo gap or smth
@@ -300,7 +205,6 @@ async fn matchmaker_manager(mut rx_matchmaker: UnboundedReceiver<MatchmakerMsg>,
         };
 
         match msg {
-
 
             MatchmakerMsg::Join(request) => {
                 waiting.push(request);
@@ -353,9 +257,8 @@ async fn simulate_game(mut player_one: MatchRequest, mut player_two: MatchReques
     });
     let (mut engines, seed) = engine_setup.await.unwrap();
 
-    let seed_text = crate::common::format_seed(seed);
-    let _ = player_one.tx_client.send(format!("GAME_START 0 {}", seed_text));
-    let _ = player_two.tx_client.send(format!("GAME_START 1 {}", seed_text));
+    let _ = player_one.tx_client.send(format_client_cmd(ClientCmd::Gamestarted(0, seed)));
+    let _ = player_two.tx_client.send(format_client_cmd(ClientCmd::Gamestarted(1, seed)));
 
     //for trace file, every applied move gets added on
     let mut p1_trace = String::new();
@@ -403,7 +306,7 @@ async fn simulate_game(mut player_one: MatchRequest, mut player_two: MatchReques
         p2_trace += &format!("{:?}", p2_move);
 
         // step 3; tell both players what actually got applied
-        let frame_line = format!("FRAME {} {:?} {:?}", frame, p1_move, p2_move);
+        let frame_line = format_client_cmd(ClientCmd::Frame(frame, p1_move, p2_move));
         let _ = player_one.tx_client.send(frame_line.clone());
         let _ = player_two.tx_client.send(frame_line);
         frame += 1;
@@ -422,25 +325,10 @@ async fn simulate_game(mut player_one: MatchRequest, mut player_two: MatchReques
         }
     }
 
-    // give results to each player
-    let p1_result;
-    let p2_result;
-    if winner == 1{
-        p1_result = "WIN";
-        p2_result = "LOSS";
-    }
-    else if winner == 2
-    {
-
-        p2_result = "WIN";
-        p1_result = "LOSS";
-    }
-    else{
-        p1_result = "DRAW";
-        p2_result = "DRAW";
-    }
-    let _ = player_one.tx_client.send(format!("GAMEOVER {}", p1_result));
-    let _ = player_two.tx_client.send(format!("GAMEOVER {}", p2_result));
+    let p1_result = outcome_for(winner, 0);
+    let p2_result = outcome_for(winner, 1);
+    let _ = player_one.tx_client.send(format_client_cmd(ClientCmd::Gameover(p1_result)));
+    let _ = player_two.tx_client.send(format_client_cmd(ClientCmd::Gameover(p2_result)));
 
     // update both elos, cna use ONE lock, then let both players queue again
     let copy_of_players;
@@ -457,14 +345,14 @@ async fn simulate_game(mut player_one: MatchRequest, mut player_two: MatchReques
     if let Some(dir) = &config.trace_dir
     {
         let path = format!("{}/{}.txt", dir, game_id);
-        let contents = format!("{}\n{}\n", p1_trace, p2_trace);
+        let contents = trace_text(&p1_trace, &p2_trace);
         let _ = tokio::fs::write(path, contents).await;
     }
 
     // tick stats file
     if let Some(dir) = &config.tick_stats{
         let path = format!("{}/{}.txt", dir, game_id);
-        let contents = tick_stats_text(&tick_times);
+        let contents = tick_stats_text(&tick_times, Duration::from_micros(TICK_MICROS));
         let _ = tokio::fs::write(path, contents).await;
     }
 }
@@ -494,99 +382,15 @@ fn take_input(rx_inputs: &mut UnboundedReceiver<Move>) -> (Move, bool){
     }
 }
 
-// elo formula, basically straight from the spec
-// score = 1 for a win, 0.5 is a draw, 0 a loss
-fn update_elo(players: &mut HashMap<String, PlayerStats>, p1_name: &str, p2_name: &str, winner: i8){
-    // have to copy the old stats first
-    let p1_old = match players.get(p1_name){
-        Some(stats) => stats.clone(),
-        None => return,
-    };
-    let p2_old = match players.get(p2_name){
-        Some(stats) => stats.clone(),
-        None => return,
-    };
-
-    let p1_score;
-    let p2_score;
-    if winner == 1{ //p1 won
-        p1_score = 1.0;
-        p2_score = 0.0;
-    }
-
-
-    else if winner == 2 { // p2 won
-        p1_score = 0.0;
-        p2_score = 1.0;
-    }
-    else
-    { // draw
-        p1_score = 0.5;
-        p2_score = 0.5;
-    }
-
-    let p1_expected = 1.0 / (1.0 +  f64::powf(10.0, ( p2_old.elo - p1_old.elo )/ 400.0) );
-    let p2_expected = 1.0 / (1.0 +  f64::powf(10.0, ( p1_old.elo - p2_old.elo )/ 400.0) );
-
-    // player one
-    if let Some(stats) = players.get_mut(p1_name){
-        stats.elo = p1_old.elo + ELO_K * (p1_score - p1_expected);
-        if winner == 1{
-            stats.wins += 1;
-        }
-        else if winner == 2{
-            stats.losses += 1;
-        }
-        else{
-            stats.draws += 1;
-        }
-    }
-
-    // p2
-    if let Some(stats) = players.get_mut(p2_name)
-    {
-        stats.elo = p2_old.elo + ELO_K * (p2_score - p2_expected);
-        if winner == 2{
-            stats.wins += 1;
-        }
-        else if winner == 1{
-            stats.losses += 1;
-        }
-        else{
-            stats.draws += 1;
-        }
-    }
-}
-
-// interval ik = tk - t(k-1)
-// both in ms, one line per tick starts at k = 1
-fn tick_stats_text(tick_times: &Vec<Instant>) -> String{
-    let mut text = String::new();
-    if tick_times.len() == 0
-    {
-        return text;
-    }
-    let first_tick = tick_times[0];
-    for k in 1..tick_times.len()
-    {
-        let interval = tick_times[k].duration_since(tick_times[k - 1]).as_micros() as i64;
-        let since_start = tick_times[k].duration_since(first_tick).as_micros() as i64;
-        let should_be_at = (k as i64) * (TICK_MICROS as i64);
-        let lateness = since_start - should_be_at;
-        text += &format!("{} {} {}\n", k, interval, lateness);
-    }
-    text
-}
-
 // Leaderboard 
 // reads the leaderboard back from disk
 //we start with an empty leaderboard if the file is empty
-async fn load_leaderboard() -> HashMap<String, PlayerStats>{
+async fn load_leaderboard() -> Leaderboard{
     let file_contents = match tokio::fs::read_to_string(LEADERBOARD_FILE).await{
         Ok(text) => text,
         Err(_) => return HashMap::new(),
     };
-    match serde_json::from_str(&file_contents){
+    match deserialize_leaderboard(&file_contents){
         Ok(players) => return players,
         Err(_) => return HashMap::new(),
     }
@@ -595,8 +399,8 @@ async fn load_leaderboard() -> HashMap<String, PlayerStats>{
 // write the leaderboard to a temp file, then renames it over the real one
 // if we crash in the middle of writing can't leave a half written file, partial failure?
 // temp_name keeps the temp files to prevent collides
-async fn save_leaderboard(players: &HashMap<String, PlayerStats>, temp_name: &str) {
-    let json = match serde_json::to_string(players){
+async fn save_leaderboard(players: &Leaderboard, temp_name: &str) {
+    let json = match serialize_leaderboard(players){
         Ok(json) => json,
         Err(_) => return,
     };

@@ -315,6 +315,7 @@ pub struct TreeSearchBot {
 
 pub struct MultiTreeSearchBot {
     engines: Vec<GameEngine>,     // one copy of the game per player
+    resources: String,
     player_id: usize,
     frame: usize,                 // used as the garbage block id
     planned_keys: VecDeque<Move>,
@@ -440,12 +441,12 @@ impl MultiPlayerBot for MultiTreeSearchBot {
         let engines = vec![GameEngine::new(config), GameEngine::new(config)];
 
         let planned_keys: VecDeque<Move> = plan_for(&engines[0]); // plan the first piece right away
-        MultiTreeSearchBot { engines, player_id: 0, frame: 0, planned_keys }
+        MultiTreeSearchBot { engines, resources: config.to_string(), player_id: 0, frame: 0, planned_keys }
     }
 
     fn start_game(&mut self, player_id: u8, seed: [u8; 16]){
         self.player_id = player_id as usize;
-        self.engines = vec![GameEngine::new_with_seed("", seed), GameEngine::new_with_seed("", seed)];
+        self.engines = vec![GameEngine::new_with_seed(&self.resources, seed), GameEngine::new_with_seed(&self.resources, seed)];
         self.frame = 0;
         self.planned_keys = plan_for(&self.engines[self.player_id]);
     }
