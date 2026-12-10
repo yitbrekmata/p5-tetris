@@ -11,10 +11,10 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::game_engine::{self, GameEngine, Move};
 
 // CONSTANTS (adjustable)
-const TICK_MICROS: u64 = 16667;                     // one tick is 1/60 sec
-const STARTING_ELO: f64 = 1000.0;                   
+pub const TICK_MICROS: u64 = 16667;                     // one tick is 1/60 sec
+pub const STARTING_ELO: f64 = 1000.0;                   
 const ELO_K: f64 = 32.0;                            
-const LEADERBOARD_FILE: &str = "leaderboard.json";  
+pub const LEADERBOARD_FILE: &str = "leaderboard.json";  
 
 #[derive(Clone)]
 pub struct AsyncServerConfig{  //struct with everything from commandline
@@ -254,14 +254,16 @@ fn try_mark_busy(state: &SharedState, username: &str) -> bool {
 // builds the whole LEADERBOARD reply
 //highest elo first, if two bots have the same elo the one smaller name goes first alpahteically
 fn leaderboard_text(state: &SharedState) -> String{
-    let mut rows: Vec<(String, PlayerStats)> = Vec::new(); // copy everything out so we let go of the lock quickly
-    {
-        let state = state.lock().unwrap();
-        for (name, stats) in state.players.iter(){
-            rows.push((name.clone(), stats.clone()));
-        }
+    let players = state.lock().unwrap().players.clone(); // copy everything out so we let go of the lock quickly
+    format_leaderboard(&players)
+}
 
-    } //relase lock by this pt
+// sorts + formats the LEADERBOARD reply. pub so the process server sends the exact same text
+pub fn format_leaderboard(players: &HashMap<String, PlayerStats>) -> String{
+    let mut rows: Vec<(String, PlayerStats)> = Vec::new();
+    for (name, stats) in players.iter(){
+        rows.push((name.clone(), stats.clone()));
+    }
 
     rows.sort_by(|a, b| {
         if a.1.elo > b.1.elo{
@@ -495,7 +497,7 @@ fn take_input(rx_inputs: &mut UnboundedReceiver<Move>) -> (Move, bool){
 
 // elo formula, basically straight from the spec
 // score = 1 for a win, 0.5 is a draw, 0 a loss
-fn update_elo(players: &mut HashMap<String, PlayerStats>, p1_name: &str, p2_name: &str, winner: i8){
+pub fn update_elo(players: &mut HashMap<String, PlayerStats>, p1_name: &str, p2_name: &str, winner: i8){
     // have to copy the old stats first
     let p1_old = match players.get(p1_name){
         Some(stats) => stats.clone(),
@@ -559,7 +561,7 @@ fn update_elo(players: &mut HashMap<String, PlayerStats>, p1_name: &str, p2_name
 
 // interval ik = tk - t(k-1)
 // both in ms, one line per tick starts at k = 1
-fn tick_stats_text(tick_times: &Vec<Instant>) -> String{
+pub fn tick_stats_text(tick_times: &Vec<Instant>) -> String{
     let mut text = String::new();
     if tick_times.len() == 0
     {

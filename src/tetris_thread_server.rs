@@ -238,10 +238,29 @@ impl Server{
         }
 
         // send game over
-        let result = GameResult{
-            win : game_engine::check_multiplayer_over(&mut engines), 
+        // send game over
+        let winner = game_engine::check_multiplayer_over(&mut engines);
+
+        // Determine each player's outcome.
+        // Assuming: 0 = player one wins, 1 = player two wins, 2 = draw.
+        let (p1_outcome, p2_outcome) = match winner {
+            0 => ("WIN", "LOSS"),
+            1 => ("LOSS", "WIN"),
+            2 => ("DRAW", "DRAW"),
+            _ => return Err(io::Error::other("Invalid game result")),
+        };
+
+        // Notify both clients that the game has ended.
+        player_one.tx_client.send(ClientCmd::Gameover(p1_outcome.to_string()))
+                            .map_err(|_| io::Error::other("Failed to notify player one"))?;
+
+        player_two.tx_client.send(ClientCmd::Gameover(p2_outcome.to_string()))
+                            .map_err(|_| io::Error::other("Failed to notify player two"))?;
+
+        let result = GameResult {
+            win: winner,
             ticks: frame
-        }; 
+        };
 
         Ok(result)
     } 

@@ -1,19 +1,31 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
+use std::fs;
 use std::io;
 use std::io::{BufReader, BufWriter, Error, ErrorKind};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::thread; // only used for thread::sleep, no threads are spawned
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::game_engine::{self, GameEngine, Move};
 use crate::common::{read_line, send_line, parse_server_tcp};
 pub use crate::common::{ClientCmd, NetworkCmd, Leaderboard, GameResult};
+// leaderboard / elo / tick stats logic is shared with the async server so both behave the same
+use crate::tetris_async_server::{PlayerStats, STARTING_ELO, LEADERBOARD_FILE, TICK_MICROS, update_elo, format_leaderboard, tick_stats_text};
 
 // When this environment variable is set, main_server runs as a game child process instead of as
 // the main server. The parent sets it when it re-launches its own executable for a game.
 const GAME_PORT_ENV: &str = "TETRIS_GAME_PORT";
+// "{server start time}-{game number}", names the trace / tick stats files (same as the async server)
+const GAME_ID_ENV: &str = "TETRIS_GAME_ID";
+// the parent re-launches itself with this arg so bin/server.rs routes the child back here
+const PROCESS_MODE_ARG: &str = "multi-process";
+
+// same values the async server gets from bin/server.rs
+const MAX_GAME_TICKS: usize = 18000;
+const TRACE_DIR: &str = "traces";
+const TICK_STATS_DIR: &str = "stats";
 
 pub struct Server{
     players : Vec<String>,
@@ -33,7 +45,8 @@ enum ClientState{
 pub struct ClientConnection{
     reader: BufReader<TcpStream>,
     writer: BufWriter<TcpStream>,
-    state: ClientState
+    state: ClientState,
+    username: Option<String> // who they matchmade as (async server's my_username)
 }
 
 // Parent's view of one running game. Replaces the thread server's simulate_game thread.
@@ -41,7 +54,19 @@ struct GameProcess{
     child: Child,
     reader: BufReader<TcpStream>, // control socket to the child
     writer: BufWriter<TcpStream>,
-    players: [usize; 2] // client ids
+    players: [usize; 2], // client ids
+    usernames: [String; 2] // for the elo update, even if a client disconnects mid game
+}
+
+// All the managerial state the parent owns. Same as the async server's ServerState, but no
+// Mutex is needed: only the parent's single loop ever touches it.
+struct Lobby{
+    players: HashMap<String, PlayerStats>, // every registered bot
+    busy: HashSet<String>,                 // bots that are queued or in a game
+    waiting: Option<usize>,                // same role as `waiting` in the thread matchmaker
+    next_id: usize,                        // ids for clients and games
+    start_time: u64,
+    game_count: usize
 }
 
 // Architecture:
@@ -52,6 +77,9 @@ struct GameProcess{
 // Game child process: when two players are matched, the parent opens a private localhost
 // TcpListener, re-launches its own executable, and the child
 // connects back.
+//
+// parent -> child lines: "INPUT <player> <move>", "LEFT <player>" (that client disconnected)
+// child -> parent lines: "FRAME <frame> <move1> <move2>", "RESULT <winner> <ticks>"
 impl Server {
     /// The main server process handles registration, leaderboard and matchmaking. For every game, it spawns a new child process
     /// (for example with std::process::Command) which runs the game session. When the game ends, the child process will report the
@@ -60,36 +88,48 @@ impl Server {
         // a re-launched copy of this executable: run one game and exit
         if let Ok(port) = env::var(GAME_PORT_ENV) {
             let port: u16 = port.parse().map_err(|_| Error::new(ErrorKind::InvalidInput, "bad game port"))?;
-            return Self::game_process(port);
+            let game_id = env::var(GAME_ID_ENV).unwrap_or_else(|_| format!("game-{port}"));
+            return Self::game_process(port, &game_id);
         }
 
         let listener = TcpListener::bind(server_addr)?;
         listener.set_nonblocking(true)?;
 
+        // make the output folders now so games don't fail when writing later
+        fs::create_dir_all(TRACE_DIR)?;
+        fs::create_dir_all(TICK_STATS_DIR)?;
+
         let mut clients: HashMap<usize, ClientConnection> = HashMap::new();
         let mut games: HashMap<usize, GameProcess> = HashMap::new();
-        let mut waiting: Option<usize> = None; // same role as `waiting` in the thread matchmaker
-        let mut next_id: usize = 0;
+        let mut lobby = Lobby{
+            players: load_leaderboard(), // get the old leaderboard back (empty if there isn't one yet)
+            busy: HashSet::new(),
+            waiting: None,
+            next_id: 0,
+            start_time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            game_count: 0
+        };
+        println!("multi-process server listening on {server_addr}");
 
         loop {
-            Self::accept_clients(&listener, &mut clients, &mut next_id);
-            Self::poll_clients(&mut clients, &mut games, &mut waiting, &mut next_id);
-            Self::poll_games(&mut clients, &mut games);
+            Self::accept_clients(&listener, &mut clients, &mut lobby);
+            Self::poll_clients(&mut clients, &mut games, &mut lobby);
+            Self::poll_games(&mut clients, &mut games, &mut lobby);
             thread::sleep(Duration::from_millis(1));
         }
     }
 
-    /*      parent process functionality        */ 
+    /*      parent process functionality        */
 
-    fn accept_clients(listener: &TcpListener, clients: &mut HashMap<usize, ClientConnection>, next_id: &mut usize) {
+    fn accept_clients(listener: &TcpListener, clients: &mut HashMap<usize, ClientConnection>, lobby: &mut Lobby) {
         loop {
             match listener.accept() {
                 Ok((stream, _)) => {
                     // client sockets stay blocking so common's read_line/send_line work on them;
                     // has_data() is what keeps the loop from freezing on a quiet client
                     let Ok((reader, writer)) = split_stream(stream) else { continue };
-                    clients.insert(*next_id, ClientConnection{reader, writer, state: ClientState::Idle});
-                    *next_id += 1;
+                    clients.insert(lobby.next_id, ClientConnection{reader, writer, state: ClientState::Idle, username: None});
+                    lobby.next_id += 1;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) => { eprintln!("accept failed: {e}"); return; }
@@ -98,23 +138,26 @@ impl Server {
     }
 
     // handles every command each client has sent since the last pass
-    fn poll_clients(clients: &mut HashMap<usize, ClientConnection>, games: &mut HashMap<usize, GameProcess>, waiting: &mut Option<usize>, next_id: &mut usize) {
+    fn poll_clients(clients: &mut HashMap<usize, ClientConnection>, games: &mut HashMap<usize, GameProcess>, lobby: &mut Lobby) {
         let ids: Vec<usize> = clients.keys().copied().collect(); // vector of all the client keys (we will use this to loop over them)
 
         for id in ids {
             loop {
                 let Some(client) = clients.get_mut(&id) else { break };
-                if !matches!(has_data(&client.reader), Ok(true)) {
-                    break;
+                match has_data(&client.reader) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    // socket error (e.g. connection reset after we wrote to a closed client): they're gone
+                    Err(_) => {
+                        Self::drop_client(id, clients, games, lobby);
+                        break;
+                    }
                 }
                 match parse_server_tcp(&mut client.reader) {
-                    Ok(cmd) => Self::handle_client_cmd(id, cmd, clients, games, waiting, next_id),
-                    // EOF or socket error: like the thread server, a game the client was in keeps running without them
+                    Ok(cmd) => Self::handle_client_cmd(id, cmd, clients, games, lobby),
+                    // EOF or socket error: the client is gone
                     Err(_) => {
-                        clients.remove(&id);
-                        if *waiting == Some(id) {
-                            *waiting = None;
-                        }
+                        Self::drop_client(id, clients, games, lobby);
                         break;
                     }
                 }
@@ -122,23 +165,53 @@ impl Server {
         }
     }
 
-    // same behaviour as the match in the thread server's client_manager abstraction of client commands
-    fn handle_client_cmd(id: usize, cmd: NetworkCmd, clients: &mut HashMap<usize, ClientConnection>, games: &mut HashMap<usize, GameProcess>, waiting: &mut Option<usize>, next_id: &mut usize) {
+    // same behaviour as the async server's client_manager ending
+    fn drop_client(id: usize, clients: &mut HashMap<usize, ClientConnection>, games: &mut HashMap<usize, GameProcess>, lobby: &mut Lobby) {
+        let Some(client) = clients.remove(&id) else { return };
+        match client.state {
+            // still waiting: take them out of the queue so they can matchmake again later
+            ClientState::Queued => {
+                if lobby.waiting == Some(id) {
+                    lobby.waiting = None;
+                }
+                if let Some(name) = &client.username {
+                    lobby.busy.remove(name);
+                }
+            }
+            // in a game: tell the child, it ends the game as a forfeit on its next tick.
+            // busy is cleared when the game's RESULT comes back
+            ClientState::InGame(game_id, player) => {
+                if let Some(game) = games.get_mut(&game_id) {
+                    let _ = send_line(&mut game.writer, &format!("LEFT {}", player));
+                }
+            }
+            ClientState::Idle => {}
+        }
+    }
+
+    // same behaviour as the match in the async server's client_manager
+    fn handle_client_cmd(id: usize, cmd: NetworkCmd, clients: &mut HashMap<usize, ClientConnection>, games: &mut HashMap<usize, GameProcess>, lobby: &mut Lobby) {
         match cmd {
-            NetworkCmd::Matchmake(_username) => {
-                // already queued or in a game -> ignore
-                if clients.get(&id).map(|c| c.state) != Some(ClientState::Idle) {
+            NetworkCmd::Matchmake(username) => {
+                // has to be registered, and can't already be queued or playing (async's try_mark_busy)
+                let idle = clients.get(&id).map(|c| c.state) == Some(ClientState::Idle);
+                if !idle || !lobby.players.contains_key(&username) || lobby.busy.contains(&username) {
+                    Self::send_to(clients, id, ClientCmd::Err);
                     return;
+                }
+                lobby.busy.insert(username.clone());
+                if let Some(client) = clients.get_mut(&id) {
+                    client.username = Some(username);
                 }
                 Self::send_to(clients, id, ClientCmd::Queueing);
 
                 // the matchmaker logic from the thread server
-                match waiting.take() {
+                match lobby.waiting.take() {
                     Some(other) if other != id && clients.contains_key(&other) => {
-                        Self::start_game(other, id, clients, games, next_id);
+                        Self::start_game(other, id, clients, games, lobby);
                     }
                     _ => {
-                        *waiting = Some(id);
+                        lobby.waiting = Some(id);
                         if let Some(client) = clients.get_mut(&id) {
                             client.state = ClientState::Queued;
                         }
@@ -153,9 +226,19 @@ impl Server {
                 }
             }
             NetworkCmd::Leaderboard => {
-                // TODO: reply with the leaderboard (leaderboard_manager is still todo!() in the thread server too)
+                let text = format_leaderboard(&lobby.players);
+                Self::send_raw(clients, id, &text);
             }
-            NetworkCmd::Register(_username) => {
+            NetworkCmd::Register(username) => {
+                // same checks as the async server's register(): length, ascii, not taken
+                let valid = !username.is_empty() && username.len() <= 32 && username.is_ascii();
+                if !valid || lobby.players.contains_key(&username) {
+                    Self::send_to(clients, id, ClientCmd::Err);
+                    return;
+                }
+                lobby.players.insert(username, PlayerStats{ elo: STARTING_ELO, wins: 0, losses: 0, draws: 0 });
+                // save right away so a new bot survives a restart (same as async)
+                save_leaderboard(&lobby.players);
                 Self::send_to(clients, id, ClientCmd::OK);
             }
             NetworkCmd::Ignore => {}
@@ -163,42 +246,51 @@ impl Server {
     }
 
     // replaces spawning the simulate_game thread: start a child process for the game
-    fn start_game(player_one: usize, player_two: usize, clients: &mut HashMap<usize, ClientConnection>, games: &mut HashMap<usize, GameProcess>, next_id: &mut usize) {
-        let (child, reader, writer) = match Self::spawn_game_process() {
+    fn start_game(player_one: usize, player_two: usize, clients: &mut HashMap<usize, ClientConnection>, games: &mut HashMap<usize, GameProcess>, lobby: &mut Lobby) {
+        let name_of = |id: usize| clients.get(&id).and_then(|c| c.username.clone()).unwrap_or_default();
+        let usernames = [name_of(player_one), name_of(player_two)];
+
+        lobby.game_count += 1;
+        let game_name = format!("{}-{}", lobby.start_time, lobby.game_count);
+
+        let (child, reader, writer) = match Self::spawn_game_process(&game_name) {
             Ok(started) => started,
             Err(e) => {
                 eprintln!("failed to start game: {e}");
-                for player in [player_one, player_two] {
+                for (player, name) in [player_one, player_two].into_iter().zip(&usernames) {
                     Self::send_to(clients, player, ClientCmd::Err);
                     if let Some(client) = clients.get_mut(&player) {
                         client.state = ClientState::Idle;
                     }
+                    lobby.busy.remove(name);
                 }
                 return;
             }
         };
 
-        let game_id = *next_id;
-        *next_id += 1;
-        games.insert(game_id, GameProcess{child, reader, writer, players: [player_one, player_two]});
+        let game_id = lobby.next_id;
+        lobby.next_id += 1;
+        games.insert(game_id, GameProcess{child, reader, writer, players: [player_one, player_two], usernames});
 
         for (index, player) in [player_one, player_two].into_iter().enumerate() {
             if let Some(client) = clients.get_mut(&player) {
                 client.state = ClientState::InGame(game_id, index);
             }
-            // same as the thread server
-            Self::send_to(clients, player, ClientCmd::Gamestarted(0, 0));
+            // tell each player which side they are (0 or 1)
+            Self::send_to(clients, player, ClientCmd::Gamestarted(index as u8, 0));
         }
     }
 
     // re-launches this executable as a game process and waits for it to connect back
-    fn spawn_game_process() -> io::Result<(Child, BufReader<TcpStream>, BufWriter<TcpStream>)> {
+    fn spawn_game_process(game_name: &str) -> io::Result<(Child, BufReader<TcpStream>, BufWriter<TcpStream>)> {
         // port 0 = let the OS pick a free port. One listener per game, so games can't mix up connections.
         let control = TcpListener::bind("127.0.0.1:0")?;
         let port = control.local_addr()?.port();
 
         let mut child = Command::new(env::current_exe()?)
+            .arg(PROCESS_MODE_ARG) // so bin/server.rs sends the child to main_server, not another server
             .env(GAME_PORT_ENV, port.to_string())
+            .env(GAME_ID_ENV, game_name)
             .stdin(Stdio::null())
             .spawn()?;
 
@@ -229,7 +321,7 @@ impl Server {
     }
 
     // reads each game process's output: forwards FRAMEs to both players, finishes the game on RESULT
-    fn poll_games(clients: &mut HashMap<usize, ClientConnection>, games: &mut HashMap<usize, GameProcess>) {
+    fn poll_games(clients: &mut HashMap<usize, ClientConnection>, games: &mut HashMap<usize, GameProcess>, lobby: &mut Lobby) {
         let game_ids: Vec<usize> = games.keys().copied().collect(); // go through our game processes and loop through them (their current states states)
 
         for game_id in game_ids {
@@ -287,58 +379,75 @@ impl Server {
                 Self::send_to(clients, player, ClientCmd::Gameover(outcome));
             }
 
-            // TODO: update the leaderboard with `result` (update_leaderboard is still todo!() in the thread server too)
+            // update both elos (a crashed game doesn't count), then let both players queue again
+            let [name_one, name_two] = &game.usernames;
+            if let Some(result) = &result {
+                update_elo(&mut lobby.players, name_one, name_two, result.win);
+                save_leaderboard(&lobby.players);
+            }
+            lobby.busy.remove(name_one);
+            lobby.busy.remove(name_two);
         }
     }
 
     // replaces the thread server's client_writer: format the command and write it to the client.
     // Write errors are ignored here; the disconnect is noticed on the next read.
     fn send_to(clients: &mut HashMap<usize, ClientConnection>, id: usize, cmd: ClientCmd) {
+        Self::send_raw(clients, id, &format_client_cmd(cmd));
+    }
+
+    // writes an already formatted line (or lines, for LEADERBOARD) to the client
+    fn send_raw(clients: &mut HashMap<usize, ClientConnection>, id: usize, text: &str) {
         if let Some(client) = clients.get_mut(&id) {
-            let _ = send_line(&mut client.writer, &format_client_cmd(cmd));
+            let _ = send_line(&mut client.writer, text);
         }
     }
 
-    // listens on rx for commands to update the state of the server (match make, leaderboard)
-    pub fn leaderboard_manager() -> io::Result<()>{
-        todo!()
-    }
+    /*      child process functionality        */
 
-    // update_leaderboard
-    pub fn update_leaderboard(&self, result: GameResult){
-        todo!()
-    }
-
-    /*      child process functionality        */ 
-    
 
     // runs one game, talking only to the parent over a localhost socket. Same tick loop as the
-    // thread server's simulate_game, but inputs come from the parent's socket instead of channels.
-    fn game_process(port: u16) -> io::Result<()> {
+    // async server's simulate_game, but inputs come from the parent's socket instead of channels.
+    fn game_process(port: u16, game_id: &str) -> io::Result<()> {
         let (mut reader, mut writer) = split_stream(TcpStream::connect(("127.0.0.1", port))?)?;
 
         let mut frame: usize = 0;
         let mut engines = [GameEngine::new(""), GameEngine::new("")];
         let mut pending: [VecDeque<Move>; 2] = [VecDeque::new(), VecDeque::new()];
-        let tick_duration = Duration::from_secs_f64(1.0 / 60.0);
+        let mut left = [false, false]; // set when the parent says that player disconnected
+        let mut traces = [String::new(), String::new()]; // every applied move, for the trace file
+        let mut tick_times: Vec<Instant> = Vec::new(); // kept in memory, only written at the end
+        let tick_duration = Duration::from_micros(TICK_MICROS);
         let mut next_tick = Instant::now();
 
-        loop {
+        // 0 = draw, 1 = player one won, 2 = player two won (same as check_multiplayer_over)
+        let winner: i8 = loop {
+            tick_times.push(Instant::now());
+
             // read only the inputs that have already arrived. If the parent is gone, read_line
             // returns an error and `?` ends the process: nobody is left to play for.
             while has_data(&reader)? {
                 let line = read_line(&mut reader)?;
                 let mut tokens = line.split_whitespace();
-                if tokens.next() != Some("INPUT") {
-                    continue;
-                }
-                let player = tokens.next().and_then(|s| s.parse::<usize>().ok());
-                let action = tokens.next().and_then(|s| s.parse::<Move>().ok());
-                if let (Some(player), Some(action)) = (player, action) {
-                    if player < 2 {
-                        pending[player].push_back(action);
+                let command = tokens.next();
+                let player = tokens.next().and_then(|s| s.parse::<usize>().ok()).filter(|p| *p < 2);
+                match (command, player) {
+                    (Some("INPUT"), Some(player)) => {
+                        if let Some(action) = tokens.next().and_then(|s| s.parse::<Move>().ok()) {
+                            pending[player].push_back(action);
+                        }
                     }
+                    (Some("LEFT"), Some(player)) => left[player] = true,
+                    _ => {}
                 }
+            }
+
+            // disconnected = LOSE, both disconnected = DRAW (same as the async server)
+            match left {
+                [true, true] => break 0,
+                [true, false] => break 2,
+                [false, true] => break 1,
+                _ => {}
             }
 
             // one input per player per frame, like try_recv in the thread server
@@ -346,19 +455,48 @@ impl Server {
             let player_two_move = pending[1].pop_front().unwrap_or(Move::E);
 
             game_engine::advance_multiplayer_frame(&mut engines, &[Some(player_one_move), Some(player_two_move)], frame);
+            traces[0] += &format!("{:?}", player_one_move);
+            traces[1] += &format!("{:?}", player_two_move);
 
             send_line(&mut writer, &format!("FRAME {} {:?} {:?}", frame, player_one_move, player_two_move))?;
 
             frame += 1;
             let over = game_engine::check_multiplayer_over(&mut engines);
             if over >= 0 {
-                send_line(&mut writer, &format!("RESULT {} {}", over, frame))?;
-                return Ok(());
+                break over;
+            }
+            // ran out of time = draw
+            if frame >= MAX_GAME_TICKS {
+                break 0;
             }
 
             next_tick += tick_duration;
             thread::sleep(next_tick.saturating_duration_since(Instant::now()));
-        }
+        };
+
+        // same trace / tick stats files as the async server (line 1 = player one's moves, line 2 = player two's)
+        let _ = fs::write(format!("{}/{}.txt", TRACE_DIR, game_id), format!("{}\n{}\n", traces[0], traces[1]));
+        let _ = fs::write(format!("{}/{}.txt", TICK_STATS_DIR, game_id), tick_stats_text(&tick_times));
+
+        send_line(&mut writer, &format!("RESULT {} {}", winner, frame))?;
+        Ok(())
+    }
+}
+
+// reads the leaderboard back from disk, empty if there's no file yet (same as the async server)
+fn load_leaderboard() -> HashMap<String, PlayerStats> {
+    fs::read_to_string(LEADERBOARD_FILE)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+// write to a temp file, then rename over the real one so a crash can't leave a half written file
+fn save_leaderboard(players: &HashMap<String, PlayerStats>) {
+    let Ok(json) = serde_json::to_string(players) else { return };
+    let temp_path = format!("{}.process.tmp", LEADERBOARD_FILE);
+    if fs::write(&temp_path, json).is_ok() {
+        let _ = fs::rename(&temp_path, LEADERBOARD_FILE);
     }
 }
 

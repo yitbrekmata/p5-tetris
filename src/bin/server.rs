@@ -18,6 +18,9 @@ pub fn main() -> io::Result<()>{
         // only start tokio for async mode,  other modes don't get extra threads
         let runtime = tokio::runtime::Runtime::new()?;
         return runtime.block_on(run_async_server(config));
+    } else if args.contains(&"multi-process".to_string()) {
+        // game child processes are re-launched with this same arg, so they end up here too
+        return p5_tetris::tetris_process_server::Server::main_server("127.0.0.1:8080");
     }
     let server = Server::main_server("127.0.0.1:8080")?; //change based on what we want to implement (like if we want to check process do Server::main_server_thread)
     Ok(())
