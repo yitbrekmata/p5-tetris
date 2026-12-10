@@ -29,6 +29,7 @@ pub struct AsyncServerConfig{  //struct with everything from commandline
 
 pub struct ServerState{
     players: Leaderboard, // every bot
+    leaderboard_dirty: bool,
     busy_players: HashSet<String>, // bots that are either playing or in a game
     active_games: HashSet<String>,
     game_count: usize,              
@@ -62,6 +63,7 @@ pub async fn run_async_server(config: AsyncServerConfig) -> std::io::Result<()>{
     let players = load_leaderboard(&config.leaderboard_file).await;
     let state: SharedState = Arc::new(Mutex::new(ServerState{
         players: players,
+        leaderboard_dirty: false,
         busy_players: HashSet::new(),
         active_games: HashSet::new(),
         game_count: 0,
@@ -76,6 +78,7 @@ pub async fn run_async_server(config: AsyncServerConfig) -> std::io::Result<()>{
     }
 
     // one matchmaker  for the whole server
+    tokio::spawn(leaderboard_writer(state.clone(), config.leaderboard_file.clone()));
     let (tx_matchmaker, rx_matchmaker) = unbounded_channel();
     tokio::spawn(matchmaker_manager(rx_matchmaker, state.clone(), config.clone()));
     let listener = TcpListener::bind(("0.0.0.0", config.port)).await?;
@@ -96,13 +99,13 @@ pub async fn run_async_server(config: AsyncServerConfig) -> std::io::Result<()>{
             }
         };
         // every client gets its own task
-        tokio::spawn(client_manager(connection, state.clone(), tx_matchmaker.clone(), config.leaderboard_file.clone()));
+        tokio::spawn(client_manager(connection, state.clone(), tx_matchmaker.clone()));
     }
 }
 
 // client tasks; one of these per connection
 // read lines from the client until they disconnect, ignore any bad/invalid lines
-async fn client_manager(connection: TcpStream, state: SharedState, tx_matchmaker: UnboundedSender<MatchmakerMsg>, leaderboard_file: PathBuf){
+async fn client_manager(connection: TcpStream, state: SharedState, tx_matchmaker: UnboundedSender<MatchmakerMsg>){
     // split so reading and writing can happen in different tasks
     let (read_half, write_half) = connection.into_split();
 
@@ -127,11 +130,9 @@ async fn client_manager(connection: TcpStream, state: SharedState, tx_matchmaker
                 {
                     let mut state = state.lock().unwrap();
                     reply = register(&mut state.players, &username);
-                }
-                if reply == "OK"{
-                    let players = state.lock().unwrap().players.clone();
-                    let temp_name = format!("reg-{}", username);
-                    save_leaderboard(&players, &leaderboard_file, &temp_name).await;
+                    if reply == "OK" {
+                        state.leaderboard_dirty = true;
+                    }
                 }
                 let _ = tx_writer.send(reply);
             }
@@ -355,7 +356,6 @@ async fn simulate_game(mut player_one: MatchRequest, mut player_two: MatchReques
     let p2_result = outcome_for(winner, 1);
 
     // update both elos, cna use ONE lock, then let both players queue again
-    let copy_of_players;
     {
         let mut state = state.lock().unwrap();
         update_elo(&mut state.players, &player_one.username, &player_two.username, winner);
@@ -363,11 +363,10 @@ async fn simulate_game(mut player_one: MatchRequest, mut player_two: MatchReques
         state.busy_players.remove(&player_two.username);
         state.active_games.remove(&player_one.username);
         state.active_games.remove(&player_two.username);
-        copy_of_players = state.players.clone();
+        state.leaderboard_dirty = true;
     } // lock released before we do .await below
     let _ = player_one.tx_client.send(format_client_cmd(ClientCmd::Gameover(p1_result)));
     let _ = player_two.tx_client.send(format_client_cmd(ClientCmd::Gameover(p2_result)));
-    save_leaderboard(&copy_of_players, &config.leaderboard_file, &game_id).await;
 
     // Trace: wire seed, player zero's applied moves, player one's applied moves.
     if let Some(dir) = &config.trace_dir
@@ -424,18 +423,30 @@ async fn load_leaderboard(path: &Path) -> Leaderboard{
     }
 }
 
-// write the leaderboard to a temp file, then renames it over the real one
-// if we crash in the middle of writing can't leave a half written file, partial failure?
-// temp_name keeps the temp files to prevent collides
-async fn save_leaderboard(players: &Leaderboard, path: &Path, temp_name: &str) {
-    let json = match serialize_leaderboard(players){
-        Ok(json) => json,
-        Err(_) => return,
-    };
-
-    let temp_path = path.with_extension(format!("json.{}.tmp", temp_name));
-    if tokio::fs::write(&temp_path, json).await.is_ok()
-    {
-        let _ = tokio::fs::rename(&temp_path, path).await;
+// Only this task writes snapshots. Registrations and games update memory immediately.
+async fn leaderboard_writer(state: SharedState, path: PathBuf) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let snapshot = {
+            let mut state = state.lock().unwrap();
+            if !state.leaderboard_dirty {
+                continue;
+            }
+            let snapshot = state.players.clone();
+            state.leaderboard_dirty = false;
+            snapshot
+        };
+        // No state lock is held during file operations. New updates mark it dirty again.
+        if let Err(error) = save_leaderboard(&snapshot, &path).await {
+            state.lock().unwrap().leaderboard_dirty = true;
+            eprintln!("could not save leaderboard; will retry: {error}");
+        }
     }
+}
+
+async fn save_leaderboard(players: &Leaderboard, path: &Path) -> std::io::Result<()> {
+    let json = serialize_leaderboard(players)?;
+    let temp_path = path.with_extension("json.snapshot.tmp");
+    tokio::fs::write(&temp_path, json).await?;
+    tokio::fs::rename(&temp_path, path).await
 }

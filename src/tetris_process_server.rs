@@ -67,6 +67,7 @@ struct GameProcess{
 // Mutex is needed: only the parent's single loop ever touches it.
 struct Lobby{
     players: HashMap<String, PlayerStats>, // every registered bot
+    leaderboard_dirty: bool,
     busy: HashSet<String>,                 // bots that are queued or in a game
     waiting: Option<usize>,                // same role as `waiting` in the thread matchmaker
     next_id: usize,                        // ids for clients and games
@@ -124,6 +125,7 @@ impl Server {
         let mut games: HashMap<usize, GameProcess> = HashMap::new();
         let mut lobby = Lobby{
             players: load_leaderboard(&config.leaderboard_file), // get the old leaderboard back (empty if there isn't one yet)
+            leaderboard_dirty: false,
             busy: HashSet::new(),
             waiting: None,
             next_id: 0,
@@ -136,10 +138,22 @@ impl Server {
             println!("multi-process server listening on {server_addr}");
         }
 
+        let save_interval = Duration::from_secs(1);
+        let mut next_save = Instant::now() + save_interval;
         loop {
             Self::accept_clients(&listener, &mut clients, &mut lobby);
             Self::poll_clients(&mut clients, &mut games, &mut lobby);
             Self::poll_games(&mut clients, &mut games, &mut lobby);
+            // Keep persistence in the parent process; no extra threads are needed.
+            if Instant::now() >= next_save {
+                if lobby.leaderboard_dirty {
+                    match save_leaderboard(&lobby.players, &lobby.config.leaderboard_file) {
+                        Ok(()) => lobby.leaderboard_dirty = false,
+                        Err(error) => eprintln!("could not save leaderboard; will retry: {error}"),
+                    }
+                }
+                next_save = Instant::now() + save_interval;
+            }
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -259,8 +273,7 @@ impl Server {
                     Self::send_to(clients, id, ClientCmd::Err);
                     return;
                 }
-                // save right away so a new bot survives a restart (same as async)
-                save_leaderboard(&lobby.players, &lobby.config.leaderboard_file);
+                lobby.leaderboard_dirty = true;
                 Self::send_to(clients, id, ClientCmd::OK);
             }
             NetworkCmd::Ignore => {
@@ -425,7 +438,7 @@ impl Server {
             let [name_one, name_two] = &game.usernames;
             if let Some(result) = &result {
                 update_elo(&mut lobby.players, name_one, name_two, result.win);
-                save_leaderboard(&lobby.players, &lobby.config.leaderboard_file);
+                lobby.leaderboard_dirty = true;
             }
             lobby.busy.remove(name_one);
             lobby.busy.remove(name_two);
@@ -560,12 +573,11 @@ fn load_leaderboard(path: &Path) -> HashMap<String, PlayerStats> {
 }
 
 // write to a temp file, then rename over the real one so a crash can't leave a half written file
-fn save_leaderboard(players: &HashMap<String, PlayerStats>, path: &Path) {
-    let Ok(json) = serialize_leaderboard(players) else { return };
+fn save_leaderboard(players: &HashMap<String, PlayerStats>, path: &Path) -> io::Result<()> {
+    let json = serialize_leaderboard(players)?;
     let temp_path = path.with_extension("json.process.tmp");
-    if fs::write(&temp_path, json).is_ok() {
-        let _ = fs::rename(&temp_path, path);
-    }
+    fs::write(&temp_path, json)?;
+    fs::rename(&temp_path, path)
 }
 
 // Lets the single-threaded loop use common's blocking read_line/parse_server_tcp without freezing:
