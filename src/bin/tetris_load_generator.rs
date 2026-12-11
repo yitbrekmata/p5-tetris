@@ -117,6 +117,9 @@ struct Args {
     n: usize,
     #[arg(long, default_value = "127.0.0.1:8080")]
     server: String,
+    /// Use a different prefix for every load generator connected to the server.
+    #[arg(long, default_value = "load-bot")]
+    username_prefix: String,
     #[arg(long, default_value = "resources")]
     resources: String,
     /// Maximum concurrent search-bot updates (each search uses worker threads).
@@ -273,6 +276,20 @@ async fn main() -> Result<()> {
             "N must be greater than zero",
         ));
     }
+    let longest_username = format!("{}-{}", args.username_prefix, args.n - 1);
+    if args.username_prefix.is_empty()
+        || !args.username_prefix.is_ascii()
+        || args
+            .username_prefix
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || longest_username.len() > 32
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "username prefix must be nonempty ASCII without whitespace or control characters; prefix-index must fit within 32 characters",
+        ));
+    }
     // Read config.json once before timing the workload, then clone the bot's
     // in-memory state. start_game resets each bot using the server's game seed.
     let bot_template = MultiRandomBot::new(Path::new(""));
@@ -304,7 +321,7 @@ async fn main() -> Result<()> {
     let mut tasks = JoinSet::new();
     for i in 0..args.n {
         let server = args.server.clone();
-        let username = format!("load-bot-{i}");
+        let username = format!("{}-{i}", args.username_prefix);
         let completed = completed.clone();
         let failed = failed.clone();
         let active = active.clone();
