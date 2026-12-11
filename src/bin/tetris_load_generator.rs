@@ -122,6 +122,9 @@ struct Args {
     username_prefix: String,
     #[arg(long, default_value = "resources")]
     resources: String,
+    /// Percentage of search bots, rounded down; the rest use random actions.
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=100))]
+    search_percent: u32,
     /// Maximum concurrent search-bot updates (each search uses worker threads).
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     search_concurrency: u32,
@@ -319,6 +322,9 @@ async fn main() -> Result<()> {
         samples
     });
     let mut tasks = JoinSet::new();
+    let mut search_budget = 0;
+    let mut basic_count = 0;
+    let mut deep_count = 0;
     for i in 0..args.n {
         let server = args.server.clone();
         let username = format!("{}-{i}", args.username_prefix);
@@ -326,17 +332,25 @@ async fn main() -> Result<()> {
         let failed = failed.clone();
         let active = active.clone();
         let records = records.clone();
-        let bot = match i % 3 {
-            0 => LoadBot::Random(bot_template.clone()),
-            remainder => LoadBot::Search {
+        // Spread search bots across the population, with exactly
+        // floor(N * search_percent / 100) searches rather than a random count.
+        search_budget += args.search_percent;
+        let bot = if search_budget >= 100 {
+            search_budget -= 100;
+            let bot_type = if basic_count == deep_count {
+                basic_count += 1;
+                TreeSearchBotType::BasicGoodBot
+            } else {
+                deep_count += 1;
+                TreeSearchBotType::DeepGoodBot
+            };
+            LoadBot::Search {
                 bot: None,
-                bot_type: if remainder == 1 {
-                    TreeSearchBotType::BasicGoodBot
-                } else {
-                    TreeSearchBotType::DeepGoodBot
-                },
+                bot_type,
                 resources: args.resources.clone(),
-            },
+            }
+        } else {
+            LoadBot::Random(bot_template.clone())
         };
         let search_slots = search_slots.clone();
         tasks.spawn(async move {
@@ -362,9 +376,9 @@ async fn main() -> Result<()> {
     );
     println!(
         "Bot mix: {} random, {} basic search, {} deep search; search concurrency: {}",
-        args.n / 3 + usize::from(args.n % 3 > 0),
-        args.n / 3 + usize::from(args.n % 3 > 1),
-        args.n / 3,
+        args.n - basic_count - deep_count,
+        basic_count,
+        deep_count,
         args.search_concurrency,
     );
     while let Some(result) = tasks.join_next().await {
