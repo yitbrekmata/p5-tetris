@@ -1,6 +1,8 @@
 // Repeatedly matchmake a population of bots until the workload deadline.
 use clap::Parser;
-use p5_tetris::bot::{MultiPlayerBot, MultiRandomBot, TetrisAction};
+use p5_tetris::bot::{
+    MultiPlayerBot, MultiRandomBot, MultiTreeSearchBot, TetrisAction, TreeSearchBotType,
+};
 use p5_tetris::server_common::parse_seed;
 use rand::RngExt;
 use std::io::{Error, ErrorKind, Result};
@@ -10,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout_at};
 
@@ -36,6 +39,77 @@ struct BotRecord {
     games: AtomicUsize,
 }
 
+// Keep each client's strategy for the whole run. Search bots are initialized
+// lazily on the blocking pool because their constructors also plan moves.
+enum LoadBot {
+    Random(MultiRandomBot),
+    Search {
+        bot: Option<Box<MultiTreeSearchBot>>,
+        bot_type: TreeSearchBotType,
+        resources: String,
+    },
+}
+
+enum BotUpdate {
+    Start { player_id: u8, seed: [u8; 16] },
+    Frame([TetrisAction; 2]),
+}
+
+impl BotUpdate {
+    fn apply(self, bot: &mut impl MultiPlayerBot) -> TetrisAction {
+        match self {
+            Self::Start { player_id, seed } => bot.start_game(player_id, seed),
+            Self::Frame(actions) => bot.update_with(&actions),
+        }
+        bot.get_move()
+    }
+}
+
+impl LoadBot {
+    async fn next_action(
+        &mut self,
+        update: BotUpdate,
+        search_slots: &Arc<Semaphore>,
+    ) -> Result<TetrisAction> {
+        match self {
+            Self::Random(bot) => Ok(update.apply(bot)),
+            Self::Search {
+                bot,
+                bot_type,
+                resources,
+            } => {
+                // Bound blocking work so thousands of search bots cannot each
+                // launch their own search workers simultaneously.
+                let permit = search_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(Error::other)?;
+                let previous = bot.take();
+                let bot_type = *bot_type;
+                let resources = resources.clone();
+                let (updated, action) = tokio::task::spawn_blocking(move || {
+                    // Hold the permit until the search finishes, even if the
+                    // client's async task is cancelled at the workload deadline.
+                    let _permit = permit;
+                    let mut bot = previous.unwrap_or_else(|| {
+                        Box::new(MultiTreeSearchBot::with_type(
+                            Path::new(&resources),
+                            bot_type,
+                        ))
+                    });
+                    let action = update.apply(bot.as_mut());
+                    (bot, action)
+                })
+                .await
+                .map_err(Error::other)?;
+                *bot = Some(updated);
+                Ok(action)
+            }
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "load-generator")]
 struct Args {
@@ -43,6 +117,11 @@ struct Args {
     n: usize,
     #[arg(long, default_value = "127.0.0.1:8080")]
     server: String,
+    #[arg(long, default_value = "resources")]
+    resources: String,
+    /// Maximum concurrent search-bot updates (each search uses worker threads).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    search_concurrency: u32,
     /// Duration in seconds; active connections close at the deadline.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     duration: u64,
@@ -74,7 +153,8 @@ fn protocol_error(stage: &str, response: &str) -> Error {
 async fn play_game(
     connection: &mut BufReader<TcpStream>,
     username: &str,
-    bot: &mut MultiRandomBot,
+    bot: &mut LoadBot,
+    search_slots: &Arc<Semaphore>,
 ) -> Result<bool> {
     send(connection, &format!("MATCHMAKE {username}")).await?;
     loop {
@@ -90,13 +170,15 @@ async fn play_game(
                     .parse()
                     .map_err(|_| invalid())?;
                 let seed = parse_seed(tokens.next().ok_or_else(invalid)?)?;
-                bot.start_game(player_id, seed);
+                let action = bot
+                    .next_action(BotUpdate::Start { player_id, seed }, search_slots)
+                    .await?;
+                send(connection, &format!("INPUT {action:?}")).await?;
                 break;
             }
             _ => return Err(invalid()),
         }
     }
-    send(connection, &format!("INPUT {:?}", bot.get_move())).await?;
     loop {
         let line = receive(connection).await?;
         let invalid = || protocol_error("gameplay", &line);
@@ -116,8 +198,10 @@ async fn play_game(
                         .parse()
                         .map_err(|_| invalid())?;
                 }
-                bot.update_with(&actions);
-                send(connection, &format!("INPUT {:?}", bot.get_move())).await?;
+                let action = bot
+                    .next_action(BotUpdate::Frame(actions), search_slots)
+                    .await?;
+                send(connection, &format!("INPUT {action:?}")).await?;
             }
             // true if this bot won (LOSS and DRAW both count as not winning)
             Some("GAMEOVER") => return Ok(tokens.next() == Some("WIN")),
@@ -139,7 +223,8 @@ async fn run_client(
     failed: &AtomicUsize,
     active: &AtomicUsize,
     record: &BotRecord,
-    mut bot: MultiRandomBot,
+    mut bot: LoadBot,
+    search_slots: &Arc<Semaphore>,
 ) {
     random_wait().await;
     let mut registered = false;
@@ -160,7 +245,7 @@ async fn run_client(
                 let won = {
                     // Active includes matchmaking and playing, but excludes pauses.
                     let _active = ActiveBot::new(active);
-                    play_game(&mut connection, username, &mut bot).await?
+                    play_game(&mut connection, username, &mut bot, search_slots).await?
                 };
                 completed.fetch_add(1, Ordering::Relaxed);
                 record.games.fetch_add(1, Ordering::Relaxed);
@@ -191,13 +276,15 @@ async fn main() -> Result<()> {
     // Read config.json once before timing the workload, then clone the bot's
     // in-memory state. start_game resets each bot using the server's game seed.
     let bot_template = MultiRandomBot::new(Path::new(""));
+    let search_slots = Arc::new(Semaphore::new(args.search_concurrency as usize));
     let started = Instant::now();
     let deadline = started + Duration::from_secs(args.duration);
     let completed = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(AtomicUsize::new(0));
     let active = Arc::new(AtomicUsize::new(0));
     // one record per bot, indexed by bot number
-    let records: Arc<Vec<BotRecord>> = Arc::new((0..args.n).map(|_| BotRecord::default()).collect());
+    let records: Arc<Vec<BotRecord>> =
+        Arc::new((0..args.n).map(|_| BotRecord::default()).collect());
     let sampled_active = active.clone();
     let sampler = tokio::spawn(async move {
         let mut samples = Vec::new();
@@ -222,11 +309,32 @@ async fn main() -> Result<()> {
         let failed = failed.clone();
         let active = active.clone();
         let records = records.clone();
-        let bot = bot_template.clone();
+        let bot = match i % 3 {
+            0 => LoadBot::Random(bot_template.clone()),
+            remainder => LoadBot::Search {
+                bot: None,
+                bot_type: if remainder == 1 {
+                    TreeSearchBotType::BasicGoodBot
+                } else {
+                    TreeSearchBotType::DeepGoodBot
+                },
+                resources: args.resources.clone(),
+            },
+        };
+        let search_slots = search_slots.clone();
         tasks.spawn(async move {
             let _ = timeout_at(
                 deadline,
-                run_client(&server, &username, &completed, &failed, &active, &records[i], bot),
+                run_client(
+                    &server,
+                    &username,
+                    &completed,
+                    &failed,
+                    &active,
+                    &records[i],
+                    bot,
+                    &search_slots,
+                ),
             )
             .await;
         });
@@ -234,6 +342,13 @@ async fn main() -> Result<()> {
     println!(
         "Started load generator: {} bots for {} seconds",
         args.n, args.duration
+    );
+    println!(
+        "Bot mix: {} random, {} basic search, {} deep search; search concurrency: {}",
+        args.n / 3 + usize::from(args.n % 3 > 0),
+        args.n / 3 + usize::from(args.n % 3 > 1),
+        args.n / 3,
+        args.search_concurrency,
     );
     while let Some(result) = tasks.join_next().await {
         result.map_err(Error::other)?;
@@ -280,11 +395,7 @@ async fn main() -> Result<()> {
             .map(|rate| (rate - mean).powi(2))
             .sum::<f64>()
             / count;
-        let mean_distance = winrates
-            .iter()
-            .map(|rate| (rate - 0.5).abs())
-            .sum::<f64>()
-            / count;
+        let mean_distance = winrates.iter().map(|rate| (rate - 0.5).abs()).sum::<f64>() / count;
 
         println!("Average win rate: {:.2}%", mean * 100.0);
         println!(
