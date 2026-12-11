@@ -12,7 +12,7 @@ use std::time::{Instant, Duration, SystemTime, UNIX_EPOCH};
 use crate::game_engine::Move;
 use crate::server_common::{ClientCmd, NetworkCmd, Leaderboard, send_line, parse_server_tcp,
     register, update_elo, leaderboard_text, format_client_cmd, outcome_for,
-    tick_stats_text, trace_text, serialize_leaderboard, deserialize_leaderboard, EloMatchmaker};
+    tick_stats_text, trace_text, serialize_leaderboard, deserialize_leaderboard, EloMatchmaker, save_queue_time};
 
 use std::path::{Path, PathBuf};
 
@@ -369,6 +369,9 @@ impl Server{
 
             // start every game the elo matchmaker can make right now
             while let Some(pair) = waiting.next_match(){
+                if let Some(dir) = &config.tick_stats {
+                    save_queue_time(dir, &pair);
+                }
                 let (first_elo, second_elo) = (pair.player_one.elo, pair.player_two.elo);
                 let first = pair.player_one.handle;
                 let second = pair.player_two.handle;

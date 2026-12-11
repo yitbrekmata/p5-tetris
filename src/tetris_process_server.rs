@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::game_engine::{self, GameEngine, Move};
 use crate::server_common::{read_line, send_line, parse_server_tcp, format_client_cmd,
     outcome_for, PlayerStats, register, update_elo, leaderboard_text, tick_stats_text,
-    trace_text, serialize_leaderboard, deserialize_leaderboard, format_seed, parse_seed, EloMatchmaker};
+    trace_text, serialize_leaderboard, deserialize_leaderboard, format_seed, parse_seed, EloMatchmaker, save_queue_time};
 pub use crate::server_common::{ClientCmd, NetworkCmd, Leaderboard, GameResult};
 
 // When this environment variable is set, main_server runs as a game child process instead of as
@@ -278,6 +278,9 @@ impl Server {
     // runs every loop pass (not just on MATCHMAKE) because the elo windows widen over time
     fn match_players(clients: &mut HashMap<usize, ClientConnection>, games: &mut HashMap<usize, GameProcess>, lobby: &mut Lobby) {
         while let Some(pair) = lobby.queue.next_match() {
+            if let Some(dir) = &lobby.config.tick_stats {
+                save_queue_time(dir, &pair);
+            }
             Self::start_game(pair.player_one.handle, pair.player_two.handle, clients, games, lobby);
         }
     }

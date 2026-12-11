@@ -11,7 +11,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::game_engine::{self, GameEngine, Move};
 use crate::server_common::{ClientCmd, NetworkCmd, Leaderboard, register, update_elo,
     leaderboard_text, parse_client_command, format_client_cmd, outcome_for,
-    tick_stats_text, trace_text, serialize_leaderboard, deserialize_leaderboard, EloMatchmaker};
+    tick_stats_text, trace_text, serialize_leaderboard, deserialize_leaderboard, EloMatchmaker, save_queue_time};
 
 // CONSTANTS (adjustable)
 const TICK_MICROS: u64 = 16667;                     // one tick is 1/60 sec
@@ -275,6 +275,9 @@ async fn matchmaker_manager(mut rx_matchmaker: UnboundedReceiver<MatchmakerMsg>,
 
         // start as many games as possible
         while let Some(pair) = waiting.next_match() {
+            if let Some(dir) = &config.tick_stats {
+                save_queue_time(dir, &pair);
+            }
             tokio::spawn(simulate_game(pair.player_one.handle, pair.player_two.handle, state.clone(), config.clone() ) );
         }
     }

@@ -413,6 +413,18 @@ impl<T> EloMatchmaker<T>{
     }
 }
 
+// adds one line per match to <dir>/queue_times.txt:
+// "<player one> <ms waited> <player two> <ms waited> <elo gap>"
+pub fn save_queue_time<T>(dir: &str, pair: &Matched<T>){
+    let line = format!("{} {} {} {} {:.1}\n",
+        pair.player_one.username, pair.wait_one.as_millis(),
+        pair.player_two.username, pair.wait_two.as_millis(), pair.elo_gap);
+    let path = std::path::Path::new(dir).join("queue_times.txt");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path){
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 impl<T> Default for EloMatchmaker<T>{
     fn default() -> Self{
         Self::new()
