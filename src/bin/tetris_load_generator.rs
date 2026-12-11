@@ -255,19 +255,47 @@ async fn main() -> Result<()> {
         average_active / args.n as f64 * 100.0,
         samples.len(),
     );
-    // mean of each bot's wins/games (draws count as games, same as the server's winrate),
-    // only counting bots that finished at least one game this run
-    let mut winrate_total = 0.0;
-    let mut bots_with_games = 0;
-    for record in records.iter() {
-        let games = record.games.load(Ordering::Relaxed);
-        if games > 0 {
-            winrate_total += record.wins.load(Ordering::Relaxed) as f64 / games as f64;
-            bots_with_games += 1;
-        }
+    // Give each bot with completed games equal weight; draws count as non-wins.
+    let winrates: Vec<f64> = records
+        .iter()
+        .filter_map(|record| {
+            let games = record.games.load(Ordering::Relaxed);
+            if games == 0 {
+                None
+            } else {
+                let wins = record.wins.load(Ordering::Relaxed);
+                Some(wins as f64 / games as f64)
+            }
+        })
+        .collect();
+
+    println!("Bots with completed games: {}", winrates.len());
+    if winrates.is_empty() {
+        println!("No completed games; win-rate statistics unavailable.");
+    } else {
+        let count = winrates.len() as f64;
+        let mean = winrates.iter().sum::<f64>() / count;
+        let variance = winrates
+            .iter()
+            .map(|rate| (rate - mean).powi(2))
+            .sum::<f64>()
+            / count;
+        let mean_distance = winrates
+            .iter()
+            .map(|rate| (rate - 0.5).abs())
+            .sum::<f64>()
+            / count;
+
+        println!("Average win rate: {:.2}%", mean * 100.0);
+        println!(
+            "Win-rate standard deviation: {:.2} percentage points",
+            variance.sqrt() * 100.0
+        );
+        println!(
+            "Mean absolute distance from 50%: {:.2} percentage points",
+            mean_distance * 100.0
+        );
     }
-    let average_winrate = if bots_with_games == 0 { 0.0 } else { winrate_total / bots_with_games as f64 };
-    println!("Average winrate: {:.3}", average_winrate);
     println!("Connections still active at the deadline were closed.");
     Ok(())
 }
